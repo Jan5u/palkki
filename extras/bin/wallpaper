@@ -1,0 +1,23 @@
+#!/bin/sh
+# wallpaper <image>: crossfades to it with awww on every monitor (awww-daemon must be running;
+# hyprland.lua starts it), records it in palkki's state file (as palkki's "Change wallpaper…"
+# does), and, with `matugen = on` in palkki's config, recolors palkki, fuzzel and foot (matugen). awww itself remembers the image across
+# logins.
+state="${XDG_STATE_HOME:-$HOME/.local/state}/palkki/wallpaper"
+
+[ $# -eq 1 ] || { echo "usage: wallpaper <image>" >&2; exit 2; }
+img=$(realpath -- "$1")
+[ -r "$img" ] || { echo "wallpaper: can't read $img" >&2; exit 1; }
+
+mkdir -p "$(dirname "$state")"
+printf '%s\n' "$img" > "$state"
+
+awww img "$img" --transition-type fade --transition-duration 1 --transition-fps 60
+
+# recolor only with `matugen = on` in palkki's config (the last on/off there wins)
+config="${XDG_CONFIG_HOME:-$HOME/.config}/palkki/config"
+matugen=$(sed -n 's/^[[:space:]]*matugen[[:space:]]*=[[:space:]]*\(on\|off\)\([[:space:]#].*\)\{0,1\}$/\1/p' "$config" 2>/dev/null | tail -n 1)
+
+# matugen 4 asks which of the image's colors to use unless --prefer picks one
+[ "$matugen" = on ] && matugen image "$img" --prefer saturation >/dev/null
+exit 0

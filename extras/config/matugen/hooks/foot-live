@@ -1,0 +1,28 @@
+#!/bin/sh
+# Recolors every open foot window from ~/.config/foot/foot-colors.ini (matugen's render): foot
+# reads its config only when a window opens, but takes colors from escape sequences (OSC 4, 10,
+# 11, 12, 17, 19) at any time. They are written to the terminal of each foot's shell.
+colors="${XDG_CONFIG_HOME:-$HOME/.config}/foot/foot-colors.ini"
+[ -r "$colors" ] || exit 0
+
+seq=$(awk -F= '
+    function osc(s, c) { printf "\033]%s;#%s\033\\", s, c }
+    /^[ \t]*#/ || NF < 2 { next }
+    { gsub(/[ \t]/, "", $1); v = $2; gsub(/^[ \t]+|[ \t]+$/, "", v) }
+    $1 == "foreground" { osc(10, v) }
+    $1 == "background" { osc(11, v) }
+    $1 == "cursor" { split(v, c, /[ \t]+/); osc(12, c[2]) }
+    $1 == "selection-background" { osc(17, v) }
+    $1 == "selection-foreground" { osc(19, v) }
+    $1 ~ /^regular[0-7]$/ { osc("4;" substr($1, 8), v) }
+    $1 ~ /^bright[0-7]$/ { osc("4;" (substr($1, 7) + 8), v) }
+' "$colors")
+
+for foot in $(pgrep -x -u "$(id -u)" foot); do
+    for child in $(cat /proc/"$foot"/task/*/children 2>/dev/null); do
+        tty=$(readlink /proc/"$child"/fd/0 2>/dev/null)
+        case "$tty" in
+        /dev/pts/*) [ -w "$tty" ] && printf '%s' "$seq" > "$tty" ;;
+        esac
+    done
+done

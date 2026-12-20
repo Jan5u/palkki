@@ -1,0 +1,2 @@
+option('titlebars', type: 'feature', value: 'auto',
+       description: 'Build palkki-titlebars, the Hyprland title bar plugin (needs the Hyprland headers)')

@@ -1,0 +1,69 @@
+# palkki config. Saved changes apply right away, no restart needed.
+# Colors are #rrggbb (background may be #rrggbbaa: aa is the opacity). Remove a line to get its
+# default. Every key is described in palkki's README.
+
+# Colors from matugen: on reads ./colors (matugen renders palkki's template there, see
+# ~/.config/matugen/config.toml) and runs matugen after "Change wallpaper…"; off uses the colors
+# set in this file (or the defaults). A color set in this file overrides matugen's.
+matugen = on
+
+# the bar itself, menus, the calendar and the window thumbnail
+# background = #242424c7
+
+# line along the top edge of the bar: a color, or none
+border = none
+
+# menu check marks (and the underline, when underline isn't set)
+# accent = #89b4fa
+
+# line under the focused window's button: a color, or none
+# underline = #89b4fa
+
+# menu separators
+# button = #313244
+
+# the hovered menu row
+# button_active = #45475a
+
+# text = #cdd6f4
+
+# minimized windows, disabled menu rows
+# text_dim = #7f849c
+
+# monitors that get a bar: all, or names from `hyprctl monitors` (e.g. DP-2, DP-3)
+monitors = all
+
+# windows each bar lists: all or monitor (only those on its own monitor)
+windows = all
+
+# live preview when hovering a window button: on or off
+thumbnails = on
+
+# the clock's calendar, menus and the window thumbnail: translucent and blurred like the bar
+# (on), or opaque (off)
+calendar_transparency = on
+menu_transparency = on
+thumbnail_transparency = on
+
+# translucent menus' opacity in percent (0-100); leave unset to use background's own alpha
+menu_opacity = 78
+
+# rounded corners of menus, the calendar and the thumbnail, in pixels (0 = square); matches
+# decoration.rounding in hyprland.lua
+corner_radius = 10
+
+# title bars drawn by the palkki-titlebars Hyprland plugin (#rrggbb). Unset keys keep the
+# plugin's own colors (plugin:palkki:* in hyprland.lua, else the defaults shown here).
+# titlebar = #000000
+# titlebar_inactive = #141414
+# titlebar_text = #cdd6f4
+# the title and buttons of unfocused windows
+# titlebar_text_inactive = #7f849c
+# titlebar_close = #f38ba8
+# titlebar_maximize = #f9e2af
+# titlebar_minimize = #a6e3a1
+
+# "Change wallpaper…" in the bar's right-click menu: a shell command that sets "$1" as the
+# wallpaper (none removes the row). awww crossfades to it (hyprland.lua starts awww-daemon);
+# with matugen = on, matugen recolors after it.
+wallpaper_command = awww img "$1" --transition-type fade --transition-duration 1 --transition-fps 60
