@@ -58,6 +58,18 @@ void fill_rect(struct canvas *c, int32_t x, int32_t y, int32_t w, int32_t h, uin
 void blend_rect(struct canvas *c, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t color,
                 uint32_t alpha);
 
+/* Like fill_rect, with corners rounded by radius r (antialiased: the edge pixels are mixed). */
+void fill_rounded_rect(struct canvas *c, int32_t x, int32_t y, int32_t w, int32_t h, int32_t r,
+                       uint32_t color);
+
+/*
+ * The Wi-Fi symbol (a dot and three arcs) in a size x size box at (x, y): the first `level`
+ * (0-4) elements in lit, the rest in unlit, each color's alpha its opacity. slash draws a line
+ * across it in lit (Wi-Fi off).
+ */
+void draw_wifi_signal(struct canvas *c, int32_t x, int32_t y, int32_t size, int level, bool slash,
+                      uint32_t lit, uint32_t unlit);
+
 /* Makes the canvas's corners transparent outside a radius r rounding, antialiased. */
 void round_corners(struct canvas *c, int32_t r);
 

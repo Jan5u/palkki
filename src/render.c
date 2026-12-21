@@ -588,3 +588,99 @@ int32_t corner_inset(int32_t y, int32_t r) {
     }
     return x;
 }
+
+void fill_rounded_rect(struct canvas *c, int32_t x, int32_t y, int32_t w, int32_t h, int32_t r,
+                       uint32_t color) {
+    r = r > w / 2 ? w / 2 : r;
+    r = r > h / 2 ? h / 2 : r;
+    r = r < 0 ? 0 : r;
+    color = premultiply(color);
+    for (int32_t row = 0; row < h; row++) {
+        int32_t py = y + row;
+        if (py < 0 || py >= c->height) {
+            continue;
+        }
+        // distance into the corner square from the nearer edge, or -1 between the corners
+        int32_t cy = row < r ? row : row >= h - r ? h - 1 - row : -1;
+        uint32_t *line = c->pixels + (size_t)py * (size_t)c->width;
+        for (int32_t col = 0; col < w; col++) {
+            int32_t px = x + col;
+            if (px < 0 || px >= c->width) {
+                continue;
+            }
+            int32_t cx = col < r ? col : col >= w - r ? w - 1 - col : -1;
+            uint32_t k = cx >= 0 && cy >= 0 ? corner_coverage(cx, cy, r) : 255;
+            line[px] = k >= 255 ? color : blend(line[px], color, k);
+        }
+    }
+}
+
+/* One element of the Wi-Fi symbol a point (px, py) is in: 0 the dot, 1-3 the arcs inside out,
+ * -1 none. The arcs are rings around the dot, cut to a wedge opening upward. */
+static int wifi_element(float px, float py, float ax, float ay, float s) {
+    float dx = px - ax, dy = ay - py;
+    float d2 = dx * dx + dy * dy;
+    float dot = 0.11f * s;
+    if (d2 <= dot * dot) {
+        return 0;
+    }
+    if (dy <= 0 || (dx < 0 ? -dx : dx) > 0.84f * dy) {
+        return -1;
+    }
+    for (int k = 1; k <= 3; k++) {
+        float r0 = (0.04f + 0.25f * (float)k) * s, r1 = r0 + 0.12f * s;
+        if (d2 >= r0 * r0 && d2 <= r1 * r1) {
+            return k;
+        }
+    }
+    return -1;
+}
+
+/* Whether (px, py) is on the slash across the symbol: within w of the segment a-b. */
+static bool on_slash(float px, float py, float ax, float ay, float bx, float by, float w) {
+    float vx = bx - ax, vy = by - ay;
+    float t = ((px - ax) * vx + (py - ay) * vy) / (vx * vx + vy * vy);
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    float ex = ax + t * vx - px, ey = ay + t * vy - py;
+    return ex * ex + ey * ey <= w * w;
+}
+
+void draw_wifi_signal(struct canvas *c, int32_t x, int32_t y, int32_t size, int level, bool slash,
+                      uint32_t lit, uint32_t unlit) {
+    float s = (float)size;
+    float ax = (float)x + s / 2, ay = (float)y + 0.9f * s;
+    uint32_t lit_p = premultiply(lit | 0xff000000), unlit_p = premultiply(unlit | 0xff000000);
+    for (int32_t row = y; row < y + size; row++) {
+        if (row < 0 || row >= c->height) {
+            continue;
+        }
+        uint32_t *line = c->pixels + (size_t)row * (size_t)c->width;
+        for (int32_t col = x; col < x + size; col++) {
+            if (col < 0 || col >= c->width) {
+                continue;
+            }
+            uint32_t n_lit = 0, n_unlit = 0;
+            for (int sy = 0; sy < 4; sy++) {
+                for (int sx = 0; sx < 4; sx++) {
+                    float px = (float)col + (float)sx * 0.25f + 0.125f;
+                    float py = (float)row + (float)sy * 0.25f + 0.125f;
+                    if (slash && on_slash(px, py, (float)x + 0.12f * s, (float)y + 0.12f * s,
+                                          (float)x + 0.88f * s, (float)y + 0.94f * s, 0.06f * s)) {
+                        n_lit++;
+                        continue;
+                    }
+                    int e = wifi_element(px, py, ax, ay, s);
+                    if (e >= 0) {
+                        e < level ? n_lit++ : n_unlit++;
+                    }
+                }
+            }
+            if (n_unlit > 0) {
+                line[col] = blend(line[col], unlit_p, n_unlit * 255 / 16 * (unlit >> 24) / 255);
+            }
+            if (n_lit > 0) {
+                line[col] = blend(line[col], lit_p, n_lit * 255 / 16 * (lit >> 24) / 255);
+            }
+        }
+    }
+}
