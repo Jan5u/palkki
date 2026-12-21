@@ -234,6 +234,78 @@ static const char *active_ssid(const struct wifi *w) {
     return w->pending_ssid;
 }
 
+static void order_clear(struct wifi *w) {
+    for (size_t i = 0; i < w->order_count; i++) {
+        free(w->order[i]);
+    }
+    free(w->order);
+    w->order = nullptr;
+    w->order_count = 0;
+}
+
+/*
+ * While the order is held: the networks listed before stay where they were (a placeholder for
+ * those gone out of range), and new ones follow, sorted among themselves, and join the order.
+ */
+static void networks_keep_order(struct wifi *w) {
+    size_t total = w->order_count + w->network_count;
+    struct wifi_network *out = total > 0 ? calloc(total, sizeof(*out)) : nullptr;
+    char **order = total > 0 ? calloc(total, sizeof(*order)) : nullptr;
+    if (total == 0 || out == nullptr || order == nullptr) {
+        free(out);
+        free(order);
+        return; // out of memory: the sorted list it is
+    }
+    bool *placed = calloc(w->network_count + 1, sizeof(*placed));
+    if (placed == nullptr) {
+        free(out);
+        free(order);
+        return;
+    }
+    size_t n = 0;
+    for (size_t i = 0; i < w->order_count; i++) {
+        size_t k = 0;
+        while (k < w->network_count && strcmp(w->networks[k].ssid, w->order[i]) != 0) {
+            k++;
+        }
+        if (k < w->network_count) {
+            out[n] = w->networks[k];
+            placed[k] = true;
+        } else {
+            out[n] = (struct wifi_network){.ssid = strdup(w->order[i]), .gone = true};
+            out[n].saved = out[n].ssid != nullptr && ssid_saved(w, out[n].ssid);
+            if (out[n].ssid == nullptr) {
+                continue;
+            }
+        }
+        order[n] = w->order[i]; // moved
+        n++;
+    }
+    for (size_t k = 0; k < w->network_count; k++) { // still sorted: new ones in sorted order
+        if (!placed[k]) {
+            out[n] = w->networks[k];
+            order[n] = strdup(w->networks[k].ssid);
+            n++;
+        }
+    }
+    free(placed);
+    for (size_t i = 0; i < w->order_count; i++) {
+        bool moved = false;
+        for (size_t k = 0; k < n && !moved; k++) {
+            moved = order[k] == w->order[i];
+        }
+        if (!moved) {
+            free(w->order[i]); // its placeholder's strdup failed
+        }
+    }
+    free(w->order);
+    free(w->networks);
+    w->order = order;
+    w->order_count = n;
+    w->networks = out;
+    w->network_count = n;
+}
+
 /* Rebuilds w->networks from the access points, one per SSID, and tells the listener. */
 static void networks_update(struct wifi *w) {
     networks_free(w);
@@ -273,7 +345,29 @@ static void networks_update(struct wifi *w) {
         n->active = active != nullptr && strcmp(active, n->ssid) == 0;
     }
     qsort(w->networks, w->network_count, sizeof(*w->networks), compare_networks);
+    if (w->order_held) {
+        networks_keep_order(w);
+    }
     notify_changed(w);
+}
+
+void wifi_hold_order(struct wifi *w, bool hold) {
+    if (w->order_held == hold) {
+        return;
+    }
+    w->order_held = hold;
+    order_clear(w);
+    if (hold) {
+        // the list as it is now is what the user sees first
+        w->order = calloc(w->network_count > 0 ? w->network_count : 1, sizeof(*w->order));
+        for (size_t i = 0; w->order != nullptr && i < w->network_count; i++) {
+            if (!w->networks[i].gone && (w->order[w->order_count] = strdup(w->networks[i].ssid))) {
+                w->order_count++;
+            }
+        }
+    } else {
+        networks_update(w); // sorted again; drops the placeholders
+    }
 }
 
 /* ---------- access points ---------- */
@@ -942,6 +1036,7 @@ void wifi_finish(struct wifi *w) {
     }
     forget_nm(w);
     networks_free(w);
+    order_clear(w);
     sd_bus_flush_close_unref(w->bus);
     *w = (struct wifi){};
 }
@@ -1032,7 +1127,7 @@ void wifi_set_enabled(struct wifi *w, bool on) {
 
 static const struct wifi_network *network_find(const struct wifi *w, const char *ssid) {
     for (size_t i = 0; i < w->network_count; i++) {
-        if (strcmp(w->networks[i].ssid, ssid) == 0) {
+        if (!w->networks[i].gone && strcmp(w->networks[i].ssid, ssid) == 0) {
             return &w->networks[i];
         }
     }

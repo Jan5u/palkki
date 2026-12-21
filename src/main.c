@@ -2414,7 +2414,7 @@ static int wifi_prompt_row(const struct palkki *p) {
 static bool wifi_row_expanded(const struct palkki *p, size_t i) {
     const char *e = p->wifi_panel.expanded;
     const struct wifi_network *n = &p->wifi.networks[i];
-    return e != nullptr && !n->enterprise && strcmp(e, n->ssid) == 0;
+    return e != nullptr && !n->enterprise && !n->gone && strcmp(e, n->ssid) == 0;
 }
 
 static int32_t wifi_prompt_h(const struct palkki *p) {
@@ -2590,7 +2590,8 @@ static int32_t walk_row(struct wifi_walk *wk, int32_t y, int row, const struct w
     bool expanded = prompt || (n != nullptr && wifi_row_expanded(p, (size_t)row));
     int32_t h = WIFI_ROW_H + (prompt ? wifi_prompt_h(p) : expanded ? WIFI_ACTIONS_H : 0);
     int32_t x0 = WIFI_PAD, w = WIFI_W - 2 * WIFI_PAD;
-    bool clickable = n != nullptr && !n->enterprise && !prompt;
+    bool clickable = n != nullptr && !n->enterprise && !n->gone && !prompt;
+    bool dim = n != nullptr && (n->enterprise || n->gone);
     walk_list_item(wk, x0, y, w, WIFI_ROW_H, clickable ? WT_ROW : WT_NONE, row);
     if (wk->c != nullptr) {
         int32_t sy = y - wp->scroll;
@@ -2603,17 +2604,19 @@ static int32_t walk_row(struct wifi_walk *wk, int32_t y, int row, const struct w
             fill_rounded_rect(&wk->list, x0, sy, w, WIFI_ROW_H, 8, p->cfg.button_active);
         }
         int level = n != nullptr ? wifi_level(n->strength) : 0;
-        uint32_t lit = n != nullptr && n->enterprise ? p->cfg.text_dim : p->cfg.text;
+        uint32_t lit = dim ? p->cfg.text_dim : p->cfg.text;
         draw_wifi_signal(&wk->list, x0 + 8, sy + (WIFI_ROW_H - WIFI_ICON_SIZE) / 2, WIFI_ICON_SIZE,
                          level, false, lit, wifi_unlit(p));
         int32_t tx = x0 + 8 + WIFI_ICON_SIZE + 10;
         int32_t tw = x0 + w - tx - 24;
         bool active = n != nullptr && n->active;
         draw_text(&wk->list, &p->font, tx, sy + 4, 18, tw, ssid,
-                  n != nullptr && n->enterprise ? p->cfg.text_dim : p->cfg.text);
+                  dim ? p->cfg.text_dim : p->cfg.text);
         const char *what;
         if (n == nullptr) {
             what = "Asks for a password";
+        } else if (n->gone) {
+            what = "Out of range"; // kept in its place until the panel closes
         } else if (n->enterprise) {
             what = "Enterprise (not supported)";
         } else if (active) {
@@ -2625,7 +2628,7 @@ static int32_t walk_row(struct wifi_walk *wk, int32_t y, int row, const struct w
         }
         draw_text(&wk->list, small_font(p), tx, sy + 22, 16, tw, what,
                   active ? p->cfg.accent : p->cfg.text_dim);
-        if (n == nullptr || n->secured) {
+        if (n == nullptr || (n->secured && !n->gone)) {
             draw_lock(&wk->list, x0 + w - 20, sy + (WIFI_ROW_H - 12) / 2, p->cfg.text_dim);
         }
     }
@@ -2979,6 +2982,7 @@ static void wifi_panel_close(struct palkki *p) {
     free(wp->expanded);
     wifi_password_clear(wp);
     *wp = (struct wifi_panel){};
+    wifi_hold_order(&p->wifi, false); // sorted again for the next time
     if (cancel) {
         // the user saw the question and closed the panel: that's no (and NM stops waiting)
         wifi_secrets_cancel(&p->wifi);
@@ -3053,6 +3057,9 @@ static void wifi_panel_open(struct palkki *p, struct bar *b, uint32_t serial) {
     zwlr_layer_surface_v1_get_popup(b->layer_surface, wp->popup);
     xdg_popup_grab(wp->popup, p->seat, serial);
     wl_surface_commit(wp->surface); // no buffer yet: attached on configure
+    // rows stay where they are while it is open: a scan re-sorting them (by signal) would move
+    // the one about to be clicked
+    wifi_hold_order(&p->wifi, true);
     wifi_scan(&p->wifi);
     schedule_redraw(p); // light the icon
 }

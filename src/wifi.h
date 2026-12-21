@@ -21,6 +21,7 @@ struct wifi_network {
     bool enterprise; // 802.1X: palkki can't ask for its credentials, so it can't be joined here
     bool saved;      // NM has a profile for it
     bool active;     // the device is connected to it, or connecting
+    bool gone; // out of range, listed only to keep the order (wifi_hold_order); ap_path nullptr
 };
 
 /* NM's question for a password, answered with wifi_secrets_reply or _cancel. */
@@ -69,6 +70,9 @@ struct wifi {
     size_t saved_count;
     struct wifi_network *networks; // sorted: the active one, saved ones, then by strength
     size_t network_count;
+    char **order; // while held: the SSIDs in the order shown, which networks keep
+    size_t order_count;
+    bool order_held;
 
     struct wifi_request request;
     char *added_conn; // a profile wifi_connect made for a new network; deleted if it fails
@@ -91,6 +95,13 @@ int wifi_fd(struct wifi *w);
 short wifi_events(struct wifi *w);
 int wifi_timeout_ms(struct wifi *w);
 bool wifi_dispatch(struct wifi *w);
+
+/*
+ * While held (the panel is open) networks keep their places: new ones are added at the end, and
+ * one going out of range stays as a `gone` placeholder. Rows then never move under the pointer.
+ * Releasing it sorts the list again.
+ */
+void wifi_hold_order(struct wifi *w, bool hold);
 
 void wifi_scan(struct wifi *w);
 void wifi_set_enabled(struct wifi *w, bool on);

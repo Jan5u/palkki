@@ -245,7 +245,9 @@ slashed when Wi-Fi is off. Left or right click it for the Wi-Fi panel:
 - The switch turns Wi-Fi on or off, and the refresh button scans again (opening the panel scans
   too); it spins while a scan runs. Under them is what the device is doing ("Connected to …").
 - The networks are listed with their signal: the one you are on first, then saved ones, then
-  the rest by strength. The list scrolls once it is longer than eight.
+  the rest by strength. The list scrolls once it is longer than eight. While the panel is open
+  the rows stay where they are, so the one you are about to click doesn't move: networks a scan
+  finds are added at the end, and one going out of range stays, dimmed, as "Out of range".
 - Click a network for its buttons: Connect (Disconnect for the one you are on) and, for one
   NetworkManager has saved, Forget. Enterprise (802.1X) networks are listed but can't be joined
   from palkki.
