@@ -192,6 +192,17 @@ local toggleMenu = "pkill -x " .. menu .. " || " .. menu
 hl.bind("SUPER + Super_L", hl.dsp.exec_cmd(toggleMenu), { release = true })
 hl.bind("SUPER + Super_R", hl.dsp.exec_cmd(toggleMenu), { release = true })
 
+-- Alt+Tab and Alt+Shift+Tab cycle focus through the workspace's windows. Focus alone doesn't
+-- raise a floating window, so each step also brings the newly focused one to the top.
+local function cycleFocus(next)
+    return function()
+        hl.dispatch(hl.dsp.window.cycle_next({ next = next }))
+        hl.dispatch(hl.dsp.window.bring_to_top())
+    end
+end
+hl.bind("ALT + Tab",         cycleFocus(true),  { repeating = true })
+hl.bind("ALT + SHIFT + Tab", cycleFocus(false), { repeating = true })
+
 -- volume, brightness and media keys (wpctl, brightnessctl, playerctl)
 hl.bind("XF86AudioRaiseVolume", hl.dsp.exec_cmd("wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+"), { locked = true, repeating = true })
 hl.bind("XF86AudioLowerVolume", hl.dsp.exec_cmd("wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-"),      { locked = true, repeating = true })
