@@ -652,10 +652,13 @@ void draw_wifi_signal(struct canvas *c, int32_t x, int32_t y, int32_t size, int 
                       uint32_t lit, uint32_t unlit) {
     static const float lit_part[5] = {0, 0.42f, 0.62f, 0.82f, 1.05f}; // of the radius, by level
     float s = (float)size;
-    float r = 0.7f * s; // a quarter circle this wide fills the box's width
+    // about 7/8 of the box wide, like the padding themed tray icons have around their glyph
+    float r = 0.62f * s;
     float round = 0.09f * s;
     float sin_a = 0.70710678f, cos_a = 0.70710678f; // 45 degrees each side
-    float ax = (float)x + s / 2, ay = (float)y + (s + r) / 2;
+    // centered on its outline, then raised a little: the bright part sits at the point and the
+    // dim top barely shows on a dark bar, so a truly centered wedge looks low
+    float ax = (float)x + s / 2, ay = (float)y + (s + r) / 2 - 0.05f * s;
     float lit_r = lit_part[level < 0 ? 0 : level > 4 ? 4 : level] * r;
     // the slash, corner to corner of the wedge's box, with a gap cut around it
     float s0x = ax - 0.46f * r, s0y = ay - 0.92f * r, s1x = ax + 0.46f * r, s1y = ay - 0.02f * r;
