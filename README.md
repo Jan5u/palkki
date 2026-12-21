@@ -9,6 +9,8 @@ to windows that don't draw their own and adds minimize, maximize and window snap
   underlined. Hovering a button shows a live thumbnail of the window.
 - **Pinned apps** stay at the left of the bar, and buttons can be reordered by dragging.
 - **System tray** (StatusNotifierItem + dbusmenu).
+- **Wi-Fi** icon and panel (NetworkManager): pick, join and forget networks, and type Wi-Fi
+  passwords in the panel; palkki is NetworkManager's secret agent, so no nm-applet is needed.
 - **Clock** with a month calendar.
 - **Bar menu** with "Change wallpaper…" and Power (sleep, restart, shut down).
 - **One process, a bar on every monitor** (or the ones you pick).
@@ -58,7 +60,8 @@ clangd picks up `build/compile_commands.json`.
 
 Dependencies:
 
-- wayland-client, freetype2, fontconfig, libsystemd (sd-bus, for the tray and the portal)
+- wayland-client, freetype2, fontconfig, libsystemd (sd-bus, for the tray, the portal and
+  NetworkManager), libxkbcommon (typing in the Wi-Fi password field)
 - gdk-pixbuf2 (optional): tray icons given by theme name (PNG, and SVG through librsvg's
   loader). Without it, only icons that apps send as pixels show.
 - the Hyprland headers (optional): to build the title bar plugin
@@ -79,7 +82,8 @@ end)
 
 -- no fade-in/out animation for the bar and its thumbnail surface
 hl.layer_rule({ match = { namespace = "^palkki.*" }, no_anim = true })
--- blur behind translucent menus and the calendar (popups of the bar's layer surface)
+-- blur behind translucent menus, the calendar and the Wi-Fi panel (popups of the bar's layer
+-- surface)
 hl.layer_rule({ match = { namespace = "^palkki$" }, blur_popups = true })
 ```
 
@@ -96,14 +100,14 @@ stderr and keep their default.
 
 | Key | What it colors |
 | --- | --- |
-| `background` | the bar, menus, the calendar and the thumbnail (default black); `#rrggbbaa` makes it translucent |
+| `background` | the bar, menus, the calendar, the Wi-Fi panel and the thumbnail (default black); `#rrggbbaa` makes it translucent |
 | `border` | a line along the bar's top edge: a color, or `none` (the default) |
-| `accent` | menu check marks, today in the calendar, and the underline unless `underline` is set |
+| `accent` | menu check marks, today in the calendar, the Wi-Fi switch, Connect buttons and password field, and the underline unless `underline` is set |
 | `underline` | under the focused window's button: a color, or `none` |
-| `button` | menu separators |
-| `button_active` | the hovered menu row |
-| `text` | text |
-| `text_dim` | minimized windows, disabled menu rows |
+| `button` | menu separators, the Wi-Fi panel's open row |
+| `button_active` | the hovered menu row or Wi-Fi network, the Wi-Fi panel's buttons |
+| `text` | text, the Wi-Fi signal arcs |
+| `text_dim` | minimized windows, disabled menu rows, the Wi-Fi panel's second lines |
 
 Window buttons have no background of their own: their icons sit on the bar.
 
@@ -120,14 +124,15 @@ Hyprland config, and an unset one falls back to it.
 | `blur` | `on`: blur behind a translucent bar (`ext-background-effect-v1`) | `on` |
 | `menu_transparency` | `on`: the tray, window, power and title bar menus follow `background`'s alpha; `off`: opaque | `on` |
 | `calendar_transparency` | the same for the calendar | `on` |
+| `wifi_transparency` | the same for the Wi-Fi panel | `on` |
 | `thumbnail_transparency` | the same for the thumbnail's title and frame (the window image stays as it is) | `on` |
 | `menu_opacity` | how opaque translucent menus are, in percent | `background`'s alpha |
-| `corner_radius` | rounds menus, the calendar and the thumbnail, in px | `0` |
+| `corner_radius` | rounds menus, the calendar, the Wi-Fi panel and the thumbnail, in px | `0` |
 
 A menu often has a window behind it, where the bar has only the wallpaper, so a menu may need
 more opacity than the bar to look the same. Set `corner_radius` to Hyprland's
 `decoration.rounding` to match your windows. A compositor without the blur protocol shows the
-bar unblurred. Menus and the calendar also need the `blur_popups` layer rule from
+bar unblurred. Menus, the calendar and the Wi-Fi panel also need the `blur_popups` layer rule from
 [Running](#running) to be blurred: `decoration.blur.popups` covers windows' popups, not those of
 layers.
 
@@ -138,11 +143,12 @@ layers.
 | `monitors` | `all`, or output names as `hyprctl monitors` lists them (`monitors = DP-2, DP-3`) | `all` |
 | `windows` | `all`: every bar lists every window; `monitor`: only the windows on that bar's monitor | `all` |
 | `thumbnails` | the live preview shown when hovering a window button, `on` or `off` | `on` |
+| `wifi` | the Wi-Fi icon and panel, and palkki as NetworkManager's secret agent, `on` or `off` | `on` |
 | `wallpaper_command` | the shell command "Change wallpaper…" runs, see below; `none` removes the row | swaybg |
 | `matugen` | `on` or `off`, see [Matugen](#matugen) | `off` |
 | `include` | reads another file's settings in place of this line | |
 
-All bars show the same windows, tray and clock. A monitor plugged in later gets its bar when it
+All bars show the same windows, tray, Wi-Fi icon and clock. A monitor plugged in later gets its bar when it
 matches `monitors`, and changing the setting adds or removes bars right away. Thumbnails and
 menus open on the bar that was hovered or clicked. With `windows = monitor`, a window moved to
 another monitor moves to that monitor's bar. A window whose monitor is not known yet shows on
@@ -230,6 +236,32 @@ click opens its menu. Drag an icon to move it; the order is saved by each item's
 (`gtk-icon-theme-name`, else KDE's), its `-dark` variant when installed. Apps that look for a
 tray only when they start (Electron: Discord, VS Code, ...) need a restart after palkki starts.
 
+### Wi-Fi
+
+With NetworkManager running and a wifi device, an icon left of the clock shows the connection:
+the signal of the network you are on, all dim when not connected, faded while connecting, and
+slashed when Wi-Fi is off. Left or right click it for the Wi-Fi panel:
+
+- The switch turns Wi-Fi on or off, and ↻ scans again (opening the panel scans too). Under them
+  is what the device is doing ("Connected to …").
+- The networks are listed with their signal: the one you are on first, then saved ones, then
+  the rest by strength. The list scrolls once it is longer than eight.
+- Click a network for its buttons: Connect (Disconnect for the one you are on) and, for one
+  NetworkManager has saved, Forget. Enterprise (802.1X) networks are listed but can't be joined
+  from palkki.
+
+palkki is NetworkManager's secret agent: whenever NetworkManager needs a Wi-Fi password (a
+network joined for the first time, a wrong or changed password), that network's row opens a
+password field. Type the password (Show reveals it) and press Enter or Connect; Escape or Cancel
+declines, and so does closing the panel. NetworkManager keeps the password in the network's
+profile, as `nmcli` does. A request that comes while the panel is closed, from
+`nmcli connection up` say, puts a dot on the icon: click it to answer, within the couple of
+minutes NetworkManager waits. Only NetworkManager's own requests are answered. Run one secret
+agent: with nm-applet or GNOME Shell also running, either may ask.
+
+The switch goes through polkit: NetworkManager allows it without a password in a local session,
+otherwise hyprpolkitagent asks. `wifi = off` removes the icon and palkki's agent.
+
 ### Clock and calendar
 
 The clock is at the right end. Left click it for a month calendar with ISO week numbers and
@@ -250,7 +282,8 @@ Right click the bar where there is no button or tray icon (the empty middle, or 
 - **Power → Sleep, Restart, Shut down** run `systemctl suspend`, `reboot` and `poweroff` right
   away, with no confirmation.
 
-Any menu or popup closes when you click outside it or click its button again.
+Any menu or popup closes when you click outside it or click its button again. Escape closes
+the Wi-Fi panel.
 
 ## palkki-titlebars (Hyprland plugin)
 

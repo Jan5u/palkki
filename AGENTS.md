@@ -11,9 +11,11 @@ palkki is two programs in one meson project:
 - `src/`: **palkki**, the taskbar. C23, single-threaded `poll` loop over Wayland, sd-bus,
   inotify and timerfd.
   - `main.c`: Wayland globals, bars (one layer surface per `wl_output`), window list, input,
-    menus, thumbnail, calendar popup, drawing. Most changes land here.
+    menus, thumbnail, calendar popup, Wi-Fi panel, drawing. Most changes land here.
   - `render.c`: software rendering into wl_shm buffers, freetype/fontconfig text with fallbacks.
   - `tray.c`: StatusNotifierWatcher/host and dbusmenu. `portal.c`: the portal's FileChooser.
+  - `wifi.c`: NetworkManager on the system bus, and palkki as NM's secret agent. Its icon,
+    panel and the keyboard input for the password field are in `main.c`.
   - `config.c`: config parsing, `include`, the `matugen` switch. `icons.c`, `apps.c`: icon
     theme and .desktop lookup. `pins.c`: pinned apps. `calendar.c`: month grid math.
     `util.c`: paths, string lists, state files.
@@ -138,6 +140,14 @@ session down. Use a nested Hyprland.
   palkki stacks its bars 32 px above the real ones.
 - Check blur by comparing pixel values over a sharp edge inside and outside the surface: at
   ~80% opacity, missing blur is easy to miss by eye.
+
+### Wi-Fi
+
+- The Wi-Fi panel talks to the real system NetworkManager, nested session or not. Connect,
+  Disconnect, Forget and the switch change the user's real network: ask before testing them.
+- NM's D-Bus policy refuses SecretAgent calls from anyone but NM (and palkki checks the sender
+  too), so a password request can't be faked with `busctl`. Test the password field by joining a
+  network, with the user's OK.
 
 ### Safety
 
