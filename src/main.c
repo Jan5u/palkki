@@ -2657,10 +2657,13 @@ static void wifi_walk(struct wifi_walk *wk) {
         draw_text(c, &p->font, WIFI_PAD + 6, hy, WIFI_HEADER_H, 120, "Wi-Fi", p->cfg.text);
         if (w->enabled) {
             if (wifi_hit_is(wp->hover, WT_RESCAN, -1)) {
-                fill_rounded_rect(c, rs_x, rs_y, rs, rs, 6, p->cfg.button_active);
+                // toward the text color, like the panel's buttons (`button_active` may be darker)
+                fill_rounded_rect(c, rs_x, rs_y, rs, rs, rs / 2,
+                                  mix_color(p->cfg.background, p->cfg.text, 40));
             }
-            draw_text_centered(c, &p->font, rs_x, rs_y, rs, rs, "↻",
-                               w->scanning ? p->cfg.text_dim : p->cfg.text);
+            int32_t icon = 18;
+            draw_refresh(c, rs_x + (rs - icon) / 2, rs_y + (rs - icon) / 2, icon,
+                         w->scanning ? p->cfg.text_dim : p->cfg.text);
         }
         uint32_t track = w->enabled ? p->cfg.accent : p->cfg.button;
         fill_rounded_rect(c, sw_x, sw_y, WIFI_SWITCH_W, WIFI_SWITCH_H, WIFI_SWITCH_H / 2, track);

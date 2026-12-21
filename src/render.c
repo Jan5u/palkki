@@ -688,3 +688,56 @@ void draw_wifi_signal(struct canvas *c, int32_t x, int32_t y, int32_t size, int 
         }
     }
 }
+
+void draw_refresh(struct canvas *c, int32_t x, int32_t y, int32_t size, uint32_t color) {
+    const float pi = 3.14159265f;
+    float s = (float)size;
+    float cx = (float)x + s / 2, cy = (float)y + s / 2;
+    float r = 0.3f * s, half = 0.055f * s; // the ring's radius, half its thickness
+    // the gap at the top right, from 20 to 75 degrees; the arrow sits at its upper end and points
+    // clockwise, the way the ring runs into it
+    float g0 = 20 * pi / 180, g1 = 75 * pi / 180;
+    float e0x = r * cosf(g0), e0y = r * sinf(g0), e1x = r * cosf(g1), e1y = r * sinf(g1);
+    float tx = sinf(g1), ty = -cosf(g1); // clockwise tangent at the arrow
+    float nx = cosf(g1), ny = sinf(g1);  // outward
+    float head_w = 0.17f * s, head_l = 0.24f * s; // r + head_w stays inside the box
+    float vx[3] = {e1x + tx * head_l, e1x + nx * head_w - tx * 0.04f * s,
+                   e1x - nx * head_w - tx * 0.04f * s};
+    float vy[3] = {e1y + ty * head_l, e1y + ny * head_w - ty * 0.04f * s,
+                   e1y - ny * head_w - ty * 0.04f * s};
+    for (int32_t row = y; row < y + size; row++) {
+        if (row < 0 || row >= c->height) {
+            continue;
+        }
+        uint32_t *line = c->pixels + (size_t)row * (size_t)c->width;
+        for (int32_t col = x; col < x + size; col++) {
+            if (col < 0 || col >= c->width) {
+                continue;
+            }
+            float px = (float)col + 0.5f - cx, py = cy - ((float)row + 0.5f); // y up
+            float a = atan2f(py, px);
+            float ring;
+            if (a > g0 && a < g1) {
+                // in the gap: the round caps of the ring's two ends
+                float d0 = sqrtf((px - e0x) * (px - e0x) + (py - e0y) * (py - e0y));
+                float d1 = sqrtf((px - e1x) * (px - e1x) + (py - e1y) * (py - e1y));
+                ring = fminf(d0, d1) - half;
+            } else {
+                ring = fabsf(sqrtf(px * px + py * py) - r) - half;
+            }
+            // the arrowhead: inside all three edges (outward edge distances, maximum)
+            float head = -1e9f;
+            for (int i = 0; i < 3; i++) {
+                int j = (i + 1) % 3, k = (i + 2) % 3;
+                float ex = vx[j] - vx[i], ey = vy[j] - vy[i];
+                float len = sqrtf(ex * ex + ey * ey);
+                float ox = ey / len, oy = -ex / len; // a normal of the edge
+                if ((vx[k] - vx[i]) * ox + (vy[k] - vy[i]) * oy > 0) {
+                    ox = -ox, oy = -oy; // pointing away from the third corner: outward
+                }
+                head = fmaxf(head, (px - vx[i]) * ox + (py - vy[i]) * oy);
+            }
+            cover(&line[col], fminf(ring, head), color);
+        }
+    }
+}

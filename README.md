@@ -242,7 +242,8 @@ With NetworkManager running and a wifi device, an icon left of the clock shows t
 the signal of the network you are on, all dim when not connected, faded while connecting, and
 slashed when Wi-Fi is off. Left or right click it for the Wi-Fi panel:
 
-- The switch turns Wi-Fi on or off, and ↻ scans again (opening the panel scans too). Under them
+- The switch turns Wi-Fi on or off, and the refresh button scans again (opening the panel scans
+  too). Under them
   is what the device is doing ("Connected to …").
 - The networks are listed with their signal: the one you are on first, then saved ones, then
   the rest by strength. The list scrolls once it is longer than eight.
