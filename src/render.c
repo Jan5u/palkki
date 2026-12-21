@@ -697,9 +697,9 @@ void draw_refresh(struct canvas *c, int32_t x, int32_t y, int32_t size, float tu
     float s = (float)size;
     float cx = (float)x + s / 2, cy = (float)y + s / 2;
     float r = 0.3f * s, half = 0.055f * s; // the ring's radius, half its thickness
-    // the gap at the top right, from 20 to 75 degrees; the arrow sits at its upper end and points
+    // the gap on the right, from -10 to 75 degrees; the arrow sits at its upper end and points
     // clockwise, the way the ring runs into it
-    float g0 = 20 * pi / 180, g1 = 75 * pi / 180;
+    float g0 = -10 * pi / 180, g1 = 75 * pi / 180;
     float e0x = r * cosf(g0), e0y = r * sinf(g0), e1x = r * cosf(g1), e1y = r * sinf(g1);
     float tx = sinf(g1), ty = -cosf(g1); // clockwise tangent at the arrow
     float nx = cosf(g1), ny = sinf(g1);  // outward
