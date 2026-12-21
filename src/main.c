@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <linux/input-event-codes.h>
 #include <locale.h>
+#include <math.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -96,6 +97,8 @@ constexpr int32_t WIFI_ERROR_H = 20;
 constexpr int32_t WIFI_SWITCH_W = 38;
 constexpr int32_t WIFI_SWITCH_H = 20;
 constexpr int WIFI_VISIBLE_ROWS = 8;      // the list scrolls past this many rows' height
+constexpr double WIFI_SPIN_PERIOD = 1.0; // seconds per turn of the rescan icon while scanning
+constexpr double WIFI_SPIN_MAX = 15;     // stop spinning even if NM never reports the scan done
 constexpr size_t WIFI_PASSWORD_MAX = 256; // bytes; WPA allows 63 characters
 constexpr int KEY_REPEAT_MAX = 8; // repeats acted on per timer wakeup, if palkki fell behind
 
@@ -287,6 +290,17 @@ struct wifi_panel {
     int32_t height; // fixed while it is open: rows must not move under the pointer
     struct palkki_buffer buffers[BUFFER_COUNT];
     struct surface_blur blur;
+    // While a scan runs the rescan icon turns. Each frame repaints only its square and damages only
+    // that, so palkki redraws, and Hyprland recomposites and re-blurs, a corner of the panel. The
+    // rest of a buffer is kept from the last full draw: gen counts full draws, buffer_gen says which
+    // one each buffer holds, and a buffer that is behind is copied from front once.
+    struct palkki_buffer *front; // the buffer last presented
+    uint32_t gen;
+    uint32_t buffer_gen[BUFFER_COUNT];
+    struct wl_callback *frame; // the next spin frame
+    bool spinning;
+    bool spin_timed_out;
+    double spin_since; // CLOCK_MONOTONIC seconds
     bool closing; // a press outside it, which the grab sent here; popup_done follows
     struct wifi_hit hover;
     char *expanded;    // SSID of the row showing its buttons, or nullptr
@@ -2632,6 +2646,41 @@ static int32_t walk_row(struct wifi_walk *wk, int32_t y, int row, const struct w
     return h;
 }
 
+static double monotonic_seconds(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+/* The rescan button's square in the panel, left of the switch. */
+static void wifi_rescan_box(int32_t *x, int32_t *y, int32_t *size) {
+    *size = WIFI_HEADER_H - 6;
+    *x = WIFI_W - WIFI_PAD - 4 - WIFI_SWITCH_W - 10 - *size;
+    *y = WIFI_PAD + 3;
+}
+
+/* The rescan button over the panel's background: its hover circle and the icon, turned by the
+ * time since the scan started. All of it is inside its square, so a spin frame redraws just
+ * this. */
+static void wifi_draw_rescan(struct palkki *p, struct canvas *c) {
+    struct wifi_panel *wp = &p->wifi_panel;
+    int32_t x, y, rs;
+    wifi_rescan_box(&x, &y, &rs);
+    if (wifi_hit_is(wp->hover, WT_RESCAN, -1)) {
+        // toward the text color, like the panel's buttons (`button_active` may be darker)
+        fill_rounded_rect(c, x, y, rs, rs, rs / 2, mix_color(p->cfg.background, p->cfg.text, 40));
+    }
+    float turn = 0;
+    if (wp->spinning) {
+        double t = (monotonic_seconds() - wp->spin_since) / WIFI_SPIN_PERIOD;
+        turn = (float)(t - floor(t));
+    }
+    int32_t icon = 18;
+    // dim only when a scan runs but the spin gave up on it
+    draw_refresh(c, x + (rs - icon) / 2, y + (rs - icon) / 2, icon, turn,
+                 p->wifi.scanning && !wp->spinning ? p->cfg.text_dim : p->cfg.text);
+}
+
 /* The header, status line and list. */
 static void wifi_walk(struct wifi_walk *wk) {
     struct palkki *p = wk->p;
@@ -2644,7 +2693,8 @@ static void wifi_walk(struct wifi_walk *wk) {
     int32_t hy = WIFI_PAD;
     int32_t sw_x = WIFI_W - WIFI_PAD - 4 - WIFI_SWITCH_W;
     int32_t sw_y = hy + (WIFI_HEADER_H - WIFI_SWITCH_H) / 2;
-    int32_t rs = WIFI_HEADER_H - 6, rs_x = sw_x - 10 - rs, rs_y = hy + 3;
+    int32_t rs, rs_x, rs_y;
+    wifi_rescan_box(&rs_x, &rs_y, &rs);
     if (wk->hx >= 0) {
         if (in_rect(wk->hx, wk->hy, sw_x - 4, hy, WIFI_SWITCH_W + 8, WIFI_HEADER_H)) {
             wk->hit = (struct wifi_hit){WT_SWITCH, -1};
@@ -2656,14 +2706,7 @@ static void wifi_walk(struct wifi_walk *wk) {
         struct canvas *c = wk->c;
         draw_text(c, &p->font, WIFI_PAD + 6, hy, WIFI_HEADER_H, 120, "Wi-Fi", p->cfg.text);
         if (w->enabled) {
-            if (wifi_hit_is(wp->hover, WT_RESCAN, -1)) {
-                // toward the text color, like the panel's buttons (`button_active` may be darker)
-                fill_rounded_rect(c, rs_x, rs_y, rs, rs, rs / 2,
-                                  mix_color(p->cfg.background, p->cfg.text, 40));
-            }
-            int32_t icon = 18;
-            draw_refresh(c, rs_x + (rs - icon) / 2, rs_y + (rs - icon) / 2, icon,
-                         w->scanning ? p->cfg.text_dim : p->cfg.text);
+            wifi_draw_rescan(p, c);
         }
         uint32_t track = w->enabled ? p->cfg.accent : p->cfg.button;
         fill_rounded_rect(c, sw_x, sw_y, WIFI_SWITCH_W, WIFI_SWITCH_H, WIFI_SWITCH_H / 2, track);
@@ -2781,12 +2824,48 @@ static struct xdg_positioner *wifi_positioner(struct palkki *p, int32_t height) 
     return pos;
 }
 
+/* The panel's background: translucent like the bar, unless `wifi_transparency = off`. */
+static uint32_t wifi_panel_bg(const struct palkki *p, bool *translucent) {
+    uint32_t opaque_bg = p->cfg.background | 0xff000000;
+    *translucent = p->cfg.wifi_transparency && opaque_bg != p->cfg.background;
+    return *translucent ? p->cfg.background : opaque_bg;
+}
+
+/* Starts or stops the spin as NM's scan starts and ends (or runs too long). */
+static void wifi_spin_update(struct palkki *p) {
+    struct wifi_panel *wp = &p->wifi_panel;
+    bool scanning = p->wifi.scanning && p->wifi.enabled;
+    if (!scanning) {
+        wp->spinning = false;
+        wp->spin_timed_out = false;
+    } else if (!wp->spinning && !wp->spin_timed_out) {
+        wp->spinning = true;
+        wp->spin_since = monotonic_seconds();
+    } else if (wp->spinning && monotonic_seconds() - wp->spin_since > WIFI_SPIN_MAX) {
+        wp->spinning = false;
+        wp->spin_timed_out = true;
+    }
+}
+
+static const struct wl_callback_listener wifi_frame_listener;
+
+/* Asks for a frame callback for the commit that follows, when the icon is spinning. */
+static void wifi_spin_request_frame(struct palkki *p) {
+    struct wifi_panel *wp = &p->wifi_panel;
+    if (!wp->spinning || wp->frame != nullptr) {
+        return;
+    }
+    wp->frame = wl_surface_frame(wp->surface);
+    wl_callback_add_listener(wp->frame, &wifi_frame_listener, p);
+}
+
 /* Redraws the panel. */
 static void wifi_panel_draw(struct palkki *p) {
     struct wifi_panel *wp = &p->wifi_panel;
     if (!wp->open) {
         return;
     }
+    wifi_spin_update(p);
     struct wifi_walk wk;
     wifi_panel_layout(p, &wk);
     if (!wp->configured) {
@@ -2798,10 +2877,8 @@ static void wifi_panel_draw(struct palkki *p) {
         return; // both busy: the next change draws it
     }
     struct canvas c = {.pixels = buf->pixels, .width = WIFI_W, .height = wp->height};
-    // translucent like the bar, unless `wifi_transparency = off`
-    uint32_t opaque_bg = p->cfg.background | 0xff000000;
-    bool translucent = p->cfg.wifi_transparency && opaque_bg != p->cfg.background;
-    fill_rect(&c, 0, 0, c.width, c.height, translucent ? p->cfg.background : opaque_bg);
+    bool translucent;
+    fill_rect(&c, 0, 0, c.width, c.height, wifi_panel_bg(p, &translucent));
     wk.c = &c;
     int32_t view_h = wp->height - WIFI_LIST_TOP - WIFI_PAD;
     wk.view_h = view_h < 0 ? 0 : view_h;
@@ -2816,8 +2893,59 @@ static void wifi_panel_draw(struct palkki *p) {
     }
     round_corners(&c, p->cfg.corner_radius);
     surface_blur_update(p, &wp->blur, wp->surface, translucent, WIFI_W, wp->height);
+    wifi_spin_request_frame(p);
     surface_present(wp->surface, buf);
+    wp->front = buf;
+    wp->buffer_gen[buf - wp->buffers] = ++wp->gen;
 }
+
+/* A spin frame: only the rescan button's square is drawn, damaged and recomposited. */
+static void wifi_panel_spin(struct palkki *p) {
+    struct wifi_panel *wp = &p->wifi_panel;
+    if (!wp->open || !wp->configured || wp->front == nullptr) {
+        return;
+    }
+    struct palkki_buffer *buf =
+        acquire_free_buffer(wp->buffers, p->shm, WIFI_W, wp->height, nullptr);
+    if (buf == nullptr) {
+        return; // both busy (rare with frame callbacks): the next change redraws it all
+    }
+    size_t i = (size_t)(buf - wp->buffers);
+    if (wp->buffer_gen[i] != wp->gen) {
+        // it holds an older full draw (or nothing): catch up with the one on screen, once
+        memcpy(buf->pixels, wp->front->pixels, buf->size);
+        wp->buffer_gen[i] = wp->gen;
+    }
+    struct canvas c = {.pixels = buf->pixels, .width = WIFI_W, .height = wp->height};
+    int32_t x, y, rs;
+    wifi_rescan_box(&x, &y, &rs);
+    bool translucent;
+    fill_rect(&c, x, y, rs, rs, wifi_panel_bg(p, &translucent));
+    wifi_draw_rescan(p, &c);
+    wifi_spin_request_frame(p);
+    wl_surface_attach(wp->surface, buf->wl_buffer, 0, 0);
+    wl_surface_damage_buffer(wp->surface, x, y, rs, rs);
+    wl_surface_commit(wp->surface);
+    buf->busy = true;
+    wp->front = buf;
+}
+
+static void on_wifi_frame(void *data, struct wl_callback *callback,
+                          [[maybe_unused]] uint32_t time) {
+    struct palkki *p = data;
+    struct wifi_panel *wp = &p->wifi_panel;
+    wl_callback_destroy(callback);
+    wp->frame = nullptr;
+    bool was = wp->spinning;
+    wifi_spin_update(p);
+    if (wp->spinning) {
+        wifi_panel_spin(p);
+    } else if (was) {
+        wifi_panel_draw(p); // gave up waiting: the icon stands still, dimmed
+    }
+}
+
+static const struct wl_callback_listener wifi_frame_listener = {.done = on_wifi_frame};
 
 static void wifi_password_clear(struct wifi_panel *wp) {
     explicit_bzero(wp->password, sizeof(wp->password));
@@ -2839,6 +2967,9 @@ static void wifi_panel_close(struct palkki *p) {
         p->keyboard_surface = nullptr;
     }
     surface_blur_destroy(&wp->blur);
+    if (wp->frame != nullptr) {
+        wl_callback_destroy(wp->frame);
+    }
     xdg_popup_destroy(wp->popup);
     xdg_surface_destroy(wp->xdg_surface);
     wl_surface_destroy(wp->surface);

@@ -70,8 +70,10 @@ void fill_rounded_rect(struct canvas *c, int32_t x, int32_t y, int32_t w, int32_
 void draw_wifi_signal(struct canvas *c, int32_t x, int32_t y, int32_t size, int level, bool slash,
                       uint32_t lit, uint32_t unlit);
 
-/* A refresh symbol (a circular arrow running clockwise) in a size x size box at (x, y). */
-void draw_refresh(struct canvas *c, int32_t x, int32_t y, int32_t size, uint32_t color);
+/* A refresh symbol (a circular arrow running clockwise) in a size x size box at (x, y), turned
+ * clockwise by `turn` (0-1 is a whole turn) about the box's center. */
+void draw_refresh(struct canvas *c, int32_t x, int32_t y, int32_t size, float turn,
+                  uint32_t color);
 
 /* Makes the canvas's corners transparent outside a radius r rounding, antialiased. */
 void round_corners(struct canvas *c, int32_t r);

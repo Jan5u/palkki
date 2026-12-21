@@ -689,8 +689,11 @@ void draw_wifi_signal(struct canvas *c, int32_t x, int32_t y, int32_t size, int 
     }
 }
 
-void draw_refresh(struct canvas *c, int32_t x, int32_t y, int32_t size, uint32_t color) {
+void draw_refresh(struct canvas *c, int32_t x, int32_t y, int32_t size, float turn,
+                  uint32_t color) {
     const float pi = 3.14159265f;
+    // turned clockwise by `turn`: each pixel is looked up turned back the other way
+    float rot_s = sinf(turn * 2 * pi), rot_c = cosf(turn * 2 * pi);
     float s = (float)size;
     float cx = (float)x + s / 2, cy = (float)y + s / 2;
     float r = 0.3f * s, half = 0.055f * s; // the ring's radius, half its thickness
@@ -714,7 +717,8 @@ void draw_refresh(struct canvas *c, int32_t x, int32_t y, int32_t size, uint32_t
             if (col < 0 || col >= c->width) {
                 continue;
             }
-            float px = (float)col + 0.5f - cx, py = cy - ((float)row + 0.5f); // y up
+            float ux = (float)col + 0.5f - cx, uy = cy - ((float)row + 0.5f); // y up
+            float px = ux * rot_c - uy * rot_s, py = ux * rot_s + uy * rot_c;
             float a = atan2f(py, px);
             float ring;
             if (a > g0 && a < g1) {
