@@ -296,6 +296,7 @@ struct wifi_panel {
     char password[WIFI_PASSWORD_MAX]; // NUL-terminated; wiped whenever it is dropped
     size_t password_len;
     bool show_password;
+    bool password_selected; // Ctrl+A: the next character replaces it all, Backspace clears it
 };
 
 /* The open menu: a tray item's dbusmenu, or the menu of a window's or pinned app's button. */
@@ -2537,14 +2538,23 @@ static void walk_prompt(struct wifi_walk *wk, int32_t x0, int32_t w, int32_t y, 
             }
         }
         int32_t sy = y - wp->scroll;
+        bool selected = wp->password_selected && wp->password_len > 0;
+        if (selected) {
+            // opaque, mixed from the field's own color: a translucent fill would cut through it
+            fill_rounded_rect(&wk->list, tx - 2, sy + 5, text_width(&p->font, text) + 4,
+                              WIFI_FIELD_H - 10, 3,
+                              mix_color(p->cfg.background | 0xff000000, p->cfg.accent, 110));
+        }
         if (*text == '\0' && wp->password_len == 0) {
             draw_text(&wk->list, &p->font, tx, sy, WIFI_FIELD_H, avail, "Password",
                       p->cfg.text_dim);
         } else {
             draw_text(&wk->list, &p->font, tx, sy, WIFI_FIELD_H, avail, text, p->cfg.text);
         }
-        int32_t caret = tx + (wp->password_len == 0 ? 0 : text_width(&p->font, text) + 1);
-        fill_rect(&wk->list, caret, sy + 7, 1, WIFI_FIELD_H - 14, p->cfg.text);
+        if (!selected) {
+            int32_t caret = tx + (wp->password_len == 0 ? 0 : text_width(&p->font, text) + 1);
+            fill_rect(&wk->list, caret, sy + 7, 1, WIFI_FIELD_H - 14, p->cfg.text);
+        }
         if (!wp->show_password) {
             explicit_bzero(masked, sizeof(masked)); // its length is the password's
         }
@@ -2810,6 +2820,7 @@ static void wifi_password_clear(struct wifi_panel *wp) {
     explicit_bzero(wp->password, sizeof(wp->password));
     wp->password_len = 0;
     wp->show_password = false;
+    wp->password_selected = false;
 }
 
 static void wifi_panel_close(struct palkki *p) {
@@ -2975,6 +2986,11 @@ static void wifi_panel_click(struct palkki *p, double x, double y) {
         wifi_submit(p);
         break;
     case WT_FIELD:
+        if (!wp->password_selected) {
+            return;
+        }
+        wp->password_selected = false; // a click in the field drops Ctrl+A's selection
+        break;
     case WT_NONE:
         return;
     }
@@ -2995,6 +3011,15 @@ static void wifi_panel_scroll(struct palkki *p, double px) {
     }
 }
 
+static void wifi_password_append(struct wifi_panel *wp, const char *utf8) {
+    size_t n = strlen(utf8);
+    if (wp->password_len + n < sizeof(wp->password)) {
+        memcpy(wp->password + wp->password_len, utf8, n);
+        wp->password_len += n;
+        wp->password[wp->password_len] = '\0';
+    }
+}
+
 /* A key pressed (or repeating) while the panel has the keyboard. */
 static void wifi_panel_key(struct palkki *p, xkb_keysym_t sym, const char *utf8, bool ctrl) {
     struct wifi_panel *wp = &p->wifi_panel;
@@ -3011,11 +3036,25 @@ static void wifi_panel_key(struct palkki *p, xkb_keysym_t sym, const char *utf8,
     if (!asking) {
         return;
     }
-    if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
+    if ((sym >= XKB_KEY_Shift_L && sym <= XKB_KEY_Hyper_R) || sym == XKB_KEY_ISO_Level3_Shift ||
+        sym == XKB_KEY_ISO_Level5_Shift || sym == XKB_KEY_Mode_switch) {
+        return; // a modifier on its own: Shift before a capital mustn't drop the selection
+    }
+    bool selected = wp->password_selected;
+    wp->password_selected = false; // any key but Ctrl+A drops the selection
+    bool printable = !ctrl && (unsigned char)utf8[0] >= 0x20 && utf8[0] != 0x7f;
+    if (ctrl && (sym == XKB_KEY_a || sym == XKB_KEY_A)) {
+        wp->password_selected = wp->password_len > 0;
+    } else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
         wifi_submit(p);
-    } else if ((ctrl && (sym == XKB_KEY_BackSpace || sym == XKB_KEY_u || sym == XKB_KEY_U))) {
+    } else if ((ctrl && (sym == XKB_KEY_BackSpace || sym == XKB_KEY_u || sym == XKB_KEY_U)) ||
+               (selected && (sym == XKB_KEY_BackSpace || sym == XKB_KEY_Delete || printable))) {
+        // cleared; a character typed over the selection is then appended below
         explicit_bzero(wp->password, sizeof(wp->password));
         wp->password_len = 0;
+        if (printable) {
+            wifi_password_append(wp, utf8);
+        }
     } else if (sym == XKB_KEY_BackSpace) {
         while (wp->password_len > 0 && (wp->password[wp->password_len - 1] & 0xc0) == 0x80) {
             wp->password[--wp->password_len] = '\0';
@@ -3023,15 +3062,10 @@ static void wifi_panel_key(struct palkki *p, xkb_keysym_t sym, const char *utf8,
         if (wp->password_len > 0) {
             wp->password[--wp->password_len] = '\0';
         }
-    } else if (!ctrl && (unsigned char)utf8[0] >= 0x20 && utf8[0] != 0x7f) {
-        size_t n = strlen(utf8);
-        if (wp->password_len + n < sizeof(wp->password)) {
-            memcpy(wp->password + wp->password_len, utf8, n);
-            wp->password_len += n;
-            wp->password[wp->password_len] = '\0';
-        }
-    } else {
-        return;
+    } else if (printable) {
+        wifi_password_append(wp, utf8);
+    } else if (!selected) {
+        return; // nothing changed
     }
     wifi_panel_draw(p);
 }

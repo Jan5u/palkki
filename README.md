@@ -253,7 +253,8 @@ slashed when Wi-Fi is off. Left or right click it for the Wi-Fi panel:
 palkki is NetworkManager's secret agent: whenever NetworkManager needs a Wi-Fi password (a
 network joined for the first time, a wrong or changed password), that network's row opens a
 password field. Type the password (Show reveals it) and press Enter or Connect; Escape or Cancel
-declines, and so does closing the panel. NetworkManager keeps the password in the network's
+declines, and so does closing the panel. Ctrl+A selects the whole password, to type over or
+delete it; Ctrl+U or Ctrl+Backspace clears it. NetworkManager keeps the password in the network's
 profile, as `nmcli` does. A request that comes while the panel is closed, from
 `nmcli connection up` say, puts a dot on the icon: click it to answer, within the couple of
 minutes NetworkManager waits. Only NetworkManager's own requests are answered. Run one secret
