@@ -284,8 +284,7 @@ struct wifi_panel {
     struct xdg_surface *xdg_surface;
     struct xdg_popup *popup;
     bool configured;
-    int32_t height; // as last asked of the compositor; it follows the list's length
-    uint32_t reposition_token;
+    int32_t height; // fixed while it is open: rows must not move under the pointer
     struct palkki_buffer buffers[BUFFER_COUNT];
     struct surface_blur blur;
     bool closing; // a press outside it, which the grab sent here; popup_done follows
@@ -2703,14 +2702,19 @@ static void wifi_walk(struct wifi_walk *wk) {
     wk->content_h = y + WIFI_GAP;
 }
 
-/* Measures the list (without drawing), keeps the scroll in range and the password field in
- * view when asked to, and returns the panel's height. */
+/*
+ * Measures the list (without drawing), keeps the scroll in range and the password field in
+ * view when asked to, and returns the panel's height. That height doesn't depend on the list:
+ * the popup sits above the bar, so a list growing as scan results come in would grow the panel
+ * upward and move every row under the pointer, and a click meant for one network would land on
+ * another. The list scrolls in a viewport of eight rows instead.
+ */
 static int32_t wifi_panel_layout(struct palkki *p, struct wifi_walk *wk) {
     struct wifi_panel *wp = &p->wifi_panel;
     *wk = (struct wifi_walk){.p = p, .hx = -1};
     wifi_walk(wk);
     int32_t max_view = WIFI_VISIBLE_ROWS * WIFI_ROW_H + 2 * WIFI_GAP; // the list's own padding
-    wk->view_h = wk->content_h < max_view ? wk->content_h : max_view;
+    wk->view_h = max_view;
     if (wp->reveal && wk->prompt_y0 >= 0) {
         if (wk->prompt_y1 > wp->scroll + wk->view_h) {
             wp->scroll = wk->prompt_y1 - wk->view_h;
@@ -2720,7 +2724,7 @@ static int32_t wifi_panel_layout(struct palkki *p, struct wifi_walk *wk) {
         }
     }
     wp->reveal = false;
-    int32_t max_scroll = wk->content_h - wk->view_h;
+    int32_t max_scroll = wk->content_h > wk->view_h ? wk->content_h - wk->view_h : 0;
     wp->scroll = wp->scroll > max_scroll ? max_scroll : wp->scroll < 0 ? 0 : wp->scroll;
     return WIFI_LIST_TOP + wk->view_h + WIFI_PAD;
 }
@@ -2755,21 +2759,14 @@ static struct xdg_positioner *wifi_positioner(struct palkki *p, int32_t height) 
     return pos;
 }
 
-/* Redraws the panel, first resizing it when its contents changed height. */
+/* Redraws the panel. */
 static void wifi_panel_draw(struct palkki *p) {
     struct wifi_panel *wp = &p->wifi_panel;
     if (!wp->open) {
         return;
     }
     struct wifi_walk wk;
-    int32_t height = wifi_panel_layout(p, &wk);
-    if (height != wp->height && wp->configured) {
-        // the list grew or shrank: the popup is placed by its size, so it moves too
-        struct xdg_positioner *pos = wifi_positioner(p, height);
-        xdg_popup_reposition(wp->popup, pos, ++wp->reposition_token);
-        xdg_positioner_destroy(pos);
-        wp->height = height;
-    }
+    wifi_panel_layout(p, &wk);
     if (!wp->configured) {
         return;
     }
