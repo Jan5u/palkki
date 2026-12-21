@@ -63,9 +63,9 @@ void fill_rounded_rect(struct canvas *c, int32_t x, int32_t y, int32_t w, int32_
                        uint32_t color);
 
 /*
- * The Wi-Fi symbol (a dot and three arcs) in a size x size box at (x, y): the first `level`
- * (0-4) elements in lit, the rest in unlit, each color's alpha its opacity. slash draws a line
- * across it in lit (Wi-Fi off).
+ * The Wi-Fi symbol in a size x size box at (x, y): a quarter-circle wedge opening upward, all of
+ * it in unlit and, from its point, as much as `level` (0-4) says in lit; each color's alpha is
+ * its opacity. slash draws a line across it in lit, with a gap cut around it (Wi-Fi off).
  */
 void draw_wifi_signal(struct canvas *c, int32_t x, int32_t y, int32_t size, int level, bool slash,
                       uint32_t lit, uint32_t unlit);

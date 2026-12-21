@@ -1,6 +1,7 @@
 #include "render.h"
 
 #include <fontconfig/fontconfig.h>
+#include <math.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -615,41 +616,50 @@ void fill_rounded_rect(struct canvas *c, int32_t x, int32_t y, int32_t w, int32_
     }
 }
 
-/* One element of the Wi-Fi symbol a point (px, py) is in: 0 the dot, 1-3 the arcs inside out,
- * -1 none. The arcs are rings around the dot, cut to a wedge opening upward. */
-static int wifi_element(float px, float py, float ax, float ay, float s) {
-    float dx = px - ax, dy = ay - py;
-    float d2 = dx * dx + dy * dy;
-    float dot = 0.11f * s;
-    if (d2 <= dot * dot) {
-        return 0;
-    }
-    if (dy <= 0 || (dx < 0 ? -dx : dx) > 0.84f * dy) {
-        return -1;
-    }
-    for (int k = 1; k <= 3; k++) {
-        float r0 = (0.04f + 0.25f * (float)k) * s, r1 = r0 + 0.12f * s;
-        if (d2 >= r0 * r0 && d2 <= r1 * r1) {
-            return k;
-        }
-    }
-    return -1;
+/* Signed distance from p (relative to the apex, y up) to a pie slice of radius r opening upward,
+ * sin_a and cos_a being its half angle's: negative inside. (Inigo Quilez's sdPie.) */
+static float sd_pie(float px, float py, float sin_a, float cos_a, float r) {
+    px = px < 0 ? -px : px;
+    float l = sqrtf(px * px + py * py) - r;
+    float t = px * sin_a + py * cos_a;
+    t = t < 0 ? 0 : t > r ? r : t;
+    float mx = px - sin_a * t, my = py - cos_a * t;
+    float m = sqrtf(mx * mx + my * my);
+    return fmaxf(l, cos_a * px - sin_a * py > 0 ? m : -m);
 }
 
-/* Whether (px, py) is on the slash across the symbol: within w of the segment a-b. */
-static bool on_slash(float px, float py, float ax, float ay, float bx, float by, float w) {
+/* Distance from p to the segment a-b. */
+static float sd_segment(float px, float py, float ax, float ay, float bx, float by) {
     float vx = bx - ax, vy = by - ay;
     float t = ((px - ax) * vx + (py - ay) * vy) / (vx * vx + vy * vy);
     t = t < 0 ? 0 : t > 1 ? 1 : t;
     float ex = ax + t * vx - px, ey = ay + t * vy - py;
-    return ex * ex + ey * ey <= w * w;
+    return sqrtf(ex * ex + ey * ey);
+}
+
+/* Mixes color into *px by coverage d (a signed distance in pixels: half a pixel of antialiasing
+ * on each side of the edge) times the color's own alpha. */
+static void cover(uint32_t *px, float d, uint32_t color) {
+    float k = 0.5f - d;
+    if (k <= 0) {
+        return;
+    }
+    uint32_t alpha = (uint32_t)((k > 1 ? 1 : k) * (float)(color >> 24));
+    *px = blend(*px, premultiply(color | 0xff000000), alpha);
 }
 
 void draw_wifi_signal(struct canvas *c, int32_t x, int32_t y, int32_t size, int level, bool slash,
                       uint32_t lit, uint32_t unlit) {
+    static const float lit_part[5] = {0, 0.42f, 0.62f, 0.82f, 1.05f}; // of the radius, by level
     float s = (float)size;
-    float ax = (float)x + s / 2, ay = (float)y + 0.9f * s;
-    uint32_t lit_p = premultiply(lit | 0xff000000), unlit_p = premultiply(unlit | 0xff000000);
+    float r = 0.7f * s; // a quarter circle this wide fills the box's width
+    float round = 0.09f * s;
+    float sin_a = 0.70710678f, cos_a = 0.70710678f; // 45 degrees each side
+    float ax = (float)x + s / 2, ay = (float)y + (s + r) / 2;
+    float lit_r = lit_part[level < 0 ? 0 : level > 4 ? 4 : level] * r;
+    // the slash, corner to corner of the wedge's box, with a gap cut around it
+    float s0x = ax - 0.46f * r, s0y = ay - 0.92f * r, s1x = ax + 0.46f * r, s1y = ay - 0.02f * r;
+    float slash_w = 0.045f * s, gap = 0.06f * s;
     for (int32_t row = y; row < y + size; row++) {
         if (row < 0 || row >= c->height) {
             continue;
@@ -659,27 +669,21 @@ void draw_wifi_signal(struct canvas *c, int32_t x, int32_t y, int32_t size, int 
             if (col < 0 || col >= c->width) {
                 continue;
             }
-            uint32_t n_lit = 0, n_unlit = 0;
-            for (int sy = 0; sy < 4; sy++) {
-                for (int sx = 0; sx < 4; sx++) {
-                    float px = (float)col + (float)sx * 0.25f + 0.125f;
-                    float py = (float)row + (float)sy * 0.25f + 0.125f;
-                    if (slash && on_slash(px, py, (float)x + 0.12f * s, (float)y + 0.12f * s,
-                                          (float)x + 0.88f * s, (float)y + 0.94f * s, 0.06f * s)) {
-                        n_lit++;
-                        continue;
-                    }
-                    int e = wifi_element(px, py, ax, ay, s);
-                    if (e >= 0) {
-                        e < level ? n_lit++ : n_unlit++;
-                    }
-                }
+            float px = (float)col + 0.5f - ax, py = ay - ((float)row + 0.5f);
+            float wedge = sd_pie(px, py, sin_a, cos_a, r - round) - round;
+            float bar = slash ? sd_segment((float)col + 0.5f, (float)row + 0.5f, s0x, s0y, s1x,
+                                           s1y) -
+                                    slash_w
+                              : 1e9f;
+            if (slash) {
+                wedge = fmaxf(wedge, -(bar - gap));
             }
-            if (n_unlit > 0) {
-                line[col] = blend(line[col], unlit_p, n_unlit * 255 / 16 * (unlit >> 24) / 255);
+            cover(&line[col], wedge, unlit);
+            if (lit_r > 0) {
+                cover(&line[col], fmaxf(wedge, sqrtf(px * px + py * py) - lit_r), lit);
             }
-            if (n_lit > 0) {
-                line[col] = blend(line[col], lit_p, n_lit * 255 / 16 * (lit >> 24) / 255);
+            if (slash) {
+                cover(&line[col], bar, lit);
             }
         }
     }
