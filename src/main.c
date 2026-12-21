@@ -2438,6 +2438,16 @@ static bool walk_list_item(struct wifi_walk *wk, int32_t x, int32_t y, int32_t w
     return wk->c != nullptr;
 }
 
+/* a mixed toward b by t (0-255), straight colors, alpha too. */
+static uint32_t mix_color(uint32_t a, uint32_t b, uint32_t t) {
+    uint32_t out = 0;
+    for (int shift = 0; shift < 32; shift += 8) {
+        uint32_t ca = (a >> shift) & 0xff, cb = (b >> shift) & 0xff;
+        out |= ((ca * (255 - t) + cb * t) / 255) << shift;
+    }
+    return out;
+}
+
 /* A button in the list, its right edge at right: returns its left edge. */
 static int32_t walk_button(struct wifi_walk *wk, int32_t right, int32_t y, const char *label,
                            enum wifi_target target, int row, bool primary, bool enabled) {
@@ -2447,16 +2457,13 @@ static int32_t walk_button(struct wifi_walk *wk, int32_t right, int32_t y, const
     int32_t x = right - w;
     if (walk_list_item(wk, x, y, w, WIFI_BUTTON_H, enabled ? target : WT_NONE, row)) {
         bool hover = enabled && wifi_hit_is(p->wifi_panel.hover, target, row);
-        // buttons sit on the expanded row, which is `button`: one step up from it
-        uint32_t fill = primary && enabled ? p->cfg.accent : p->cfg.button_active;
+        // Buttons sit on the open row, which is `button`. They are that mixed toward the text
+        // color, and more so when hovered, not `button_active`: a theme (matugen's) may make
+        // that darker than `button`, and the button would sink into the row instead.
+        uint32_t fill = primary && enabled ? p->cfg.accent : p->cfg.button;
+        fill = mix_color(fill, p->cfg.text, primary && enabled ? hover ? 70 : 0 : hover ? 60 : 25);
         int32_t sy = y - p->wifi_panel.scroll;
         fill_rounded_rect(&wk->list, x, sy, w, WIFI_BUTTON_H, 6, fill);
-        if (hover && !primary) {
-            blend_rect(&wk->list, x + 2, sy + WIFI_BUTTON_H - 3, w - 4, 1, p->cfg.text, 90);
-        }
-        if (primary && enabled && hover) {
-            blend_rect(&wk->list, x + 2, sy + WIFI_BUTTON_H - 3, w - 4, 1, 0xffffffff, 90);
-        }
         uint32_t fg = !enabled  ? p->cfg.text_dim
                       : primary ? p->cfg.background | 0xff000000
                                 : p->cfg.text;
@@ -2566,7 +2573,9 @@ static int32_t walk_row(struct wifi_walk *wk, int32_t y, int row, const struct w
         if (expanded) {
             fill_rounded_rect(&wk->list, x0, sy, w, h, 8, p->cfg.button);
         }
-        if (clickable && wifi_hit_is(wp->hover, WT_ROW, row)) {
+        // an open row keeps one color: lighting its top part as the pointer passes would make
+        // the row seem to change under its buttons
+        if (clickable && !expanded && wifi_hit_is(wp->hover, WT_ROW, row)) {
             fill_rounded_rect(&wk->list, x0, sy, w, WIFI_ROW_H, 8, p->cfg.button_active);
         }
         int level = n != nullptr ? wifi_level(n->strength) : 0;
