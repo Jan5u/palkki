@@ -67,7 +67,7 @@ declare -A arch_pkg=(
     [pixman-1]=pixman [pangocairo]=pango [libdrm]=libdrm [libinput]=libinput
     [xkbcommon]=libxkbcommon
 )
-bar_modules=(wayland-client wayland-scanner wayland-protocols freetype2 fontconfig libsystemd)
+bar_modules=(wayland-client wayland-scanner wayland-protocols freetype2 fontconfig libsystemd xkbcommon)
 plugin_modules=(hyprland pixman-1 pangocairo libdrm libinput wayland-server xkbcommon)
 
 missing_tools=()

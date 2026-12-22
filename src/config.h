@@ -7,8 +7,9 @@
  * User settings from $XDG_CONFIG_HOME/palkki/config (default ~/.config/palkki/config):
  * `key = value` lines, `#` starts a comment. Colors are #rrggbb (`background` may be #rrggbbaa);
  * `monitors` is `all` or output names separated by spaces or commas; `windows` is `all` (default)
- * or `monitor`; `thumbnails`, `blur`, `calendar_transparency`, `menu_transparency` and
- * `thumbnail_transparency` are `on` (default) or `off`; `corner_radius` (pixels) and
+ * or `monitor`; `thumbnails`, `blur`, `calendar_transparency`, `menu_transparency`,
+ * `thumbnail_transparency`, `wifi` and `wifi_transparency` are `on` (default) or `off`;
+ * `corner_radius` (pixels) and
  * `menu_opacity` (percent) are whole numbers from 0 to 100. `wallpaper_command` is a shell command, the rest of the line, that gets the chosen
  * image as "$1" (`none`: no "Change wallpaper…" row). `matugen = on` (default off) reads the
  * matugen colour file `colors` beside the config before the config's own lines, wherever in the
@@ -53,6 +54,11 @@ struct palkki_config {
     // the clock's calendar is as translucent as `background` (`calendar_transparency = on`, the
     // default); off makes it opaque
     bool calendar_transparency;
+    // the Wi-Fi panel likewise (`wifi_transparency = on`, the default)
+    bool wifi_transparency;
+    // the Wi-Fi icon and panel, and palkki as NetworkManager's secret agent (`wifi = on`, the
+    // default); off drops the system bus connection
+    bool wifi;
     // menus and the window thumbnail likewise (`menu_transparency`, `thumbnail_transparency`)
     bool menu_transparency;
     // translucent menus' opacity in percent (`menu_opacity`); -1: background's own alpha

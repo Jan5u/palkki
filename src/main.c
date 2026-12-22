@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <linux/input-event-codes.h>
 #include <locale.h>
+#include <math.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -15,6 +16,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
+#include <xkbcommon/xkbcommon.h>
 
 #include "apps.h"
 #include "calendar.h"
@@ -28,6 +30,7 @@
 #include "render.h"
 #include "tray.h"
 #include "util.h"
+#include "wifi.h"
 #include "wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
@@ -79,6 +82,25 @@ constexpr double CAL_SCROLL_STEP = 15; // touchpad: wl_pointer.axis units per mo
                                        // notch's worth; wheels count notches instead)
 
 enum calendar_part : int32_t { CAL_NONE, CAL_PREV, CAL_TITLE, CAL_NEXT };
+
+constexpr int32_t WIFI_SLOT_W = TRAY_SLOT_W; // the icon's cell, left of the clock
+constexpr int32_t WIFI_ICON_SIZE = 22;       // the signal symbol in the panel's rows
+constexpr int32_t WIFI_W = 340;              // the panel
+constexpr int32_t WIFI_PAD = 8;
+constexpr int32_t WIFI_HEADER_H = 34;
+constexpr int32_t WIFI_STATUS_H = 20;
+constexpr int32_t WIFI_ROW_H = 42;
+constexpr int32_t WIFI_GAP = 6;
+constexpr int32_t WIFI_BUTTON_H = 28;
+constexpr int32_t WIFI_FIELD_H = 32;
+constexpr int32_t WIFI_ERROR_H = 20;
+constexpr int32_t WIFI_SWITCH_W = 38;
+constexpr int32_t WIFI_SWITCH_H = 20;
+constexpr int WIFI_VISIBLE_ROWS = 8;      // the list scrolls past this many rows' height
+constexpr double WIFI_SPIN_PERIOD = 1.0; // seconds per turn of the rescan icon while scanning
+constexpr double WIFI_SPIN_MAX = 15;     // stop spinning even if NM never reports the scan done
+constexpr size_t WIFI_PASSWORD_MAX = 256; // bytes; WPA allows 63 characters
+constexpr int KEY_REPEAT_MAX = 8; // repeats acted on per timer wakeup, if palkki fell behind
 
 constexpr int32_t THUMB_MAX_W = 320; // captured window is scaled down to fit this box
 constexpr int32_t THUMB_MAX_H = 200;
@@ -235,6 +257,62 @@ struct calendar_popup {
     bool closing; // a press outside it, which the grab sent here; popup_done follows
 };
 
+enum wifi_target {
+    WT_NONE,
+    WT_SWITCH,
+    WT_RESCAN,
+    WT_ROW,
+    WT_CONNECT,
+    WT_DISCONNECT,
+    WT_FORGET,
+    WT_FIELD,
+    WT_SHOW,
+    WT_CANCEL,
+    WT_SUBMIT,
+};
+
+/* What is under the pointer: a target, and the network row it belongs to (an index into
+ * wifi.networks; -1 for the panel's own controls, or a password asked for a network not in
+ * the list). */
+struct wifi_hit {
+    enum wifi_target target;
+    int row;
+};
+
+/* The Wi-Fi panel shown above its icon: an xdg_popup of the bar it was opened from. */
+struct wifi_panel {
+    bool open;
+    struct bar *bar;
+    struct wl_surface *surface;
+    struct xdg_surface *xdg_surface;
+    struct xdg_popup *popup;
+    bool configured;
+    int32_t height; // fixed while it is open: rows must not move under the pointer
+    struct palkki_buffer buffers[BUFFER_COUNT];
+    struct surface_blur blur;
+    // While a scan runs the rescan icon turns. Each frame repaints only its square and damages only
+    // that, so palkki redraws, and Hyprland recomposites and re-blurs, a corner of the panel. The
+    // rest of a buffer is kept from the last full draw: gen counts full draws, buffer_gen says which
+    // one each buffer holds, and a buffer that is behind is copied from front once.
+    struct palkki_buffer *front; // the buffer last presented
+    uint32_t gen;
+    uint32_t buffer_gen[BUFFER_COUNT];
+    struct wl_callback *frame; // the next spin frame
+    bool spinning;
+    bool spin_timed_out;
+    double spin_since; // CLOCK_MONOTONIC seconds
+    bool closing; // a press outside it, which the grab sent here; popup_done follows
+    struct wifi_hit hover;
+    char *expanded;    // SSID of the row showing its buttons, or nullptr
+    int32_t scroll;    // px the list is scrolled down
+    bool reveal;       // scroll the password field into view at the next layout
+    bool request_seen; // the pending password request was shown: closing the panel cancels it
+    char password[WIFI_PASSWORD_MAX]; // NUL-terminated; wiped whenever it is dropped
+    size_t password_len;
+    bool show_password;
+    bool password_selected; // Ctrl+A: the next character replaces it all, Backspace clears it
+};
+
 /* The open menu: a tray item's dbusmenu, or the menu of a window's or pinned app's button. */
 struct menu {
     struct tray_item *item;     // a tray item's menu, or nullptr
@@ -283,7 +361,18 @@ struct palkki {
     // axis before axis_source / axis_discrete, so neither can wait for the other)
     double axis_value;
     int32_t axis_discrete; // wheel notches; when set, axis_value is the same motion
-    bool hover_pending; // focus moved between our surfaces: update_hover at wl_pointer.frame
+    bool hover_pending;    // focus moved between our surfaces: update_hover at wl_pointer.frame
+
+    // keyboard: only the Wi-Fi panel's password field reads it
+    struct wl_keyboard *keyboard;
+    struct xkb_context *xkb_context;
+    struct xkb_keymap *xkb_keymap;
+    struct xkb_state *xkb_state;
+    struct wl_surface *keyboard_surface; // which of our surfaces has keyboard focus
+    int repeat_fd;                       // timerfd: the held key repeats
+    int32_t repeat_rate;                 // per second; 0: keys don't repeat
+    int32_t repeat_delay;                // ms before the first repeat
+    uint32_t repeat_key;                 // xkb keycode repeating, 0 for none
 
     struct font font;
     struct font font_small; // the calendar's week numbers
@@ -314,7 +403,11 @@ struct palkki {
     bool power_menu_dismissed;              // likewise, the power menu
     struct calendar_popup calendar;
     bool calendar_dismissed; // likewise, the calendar
-    struct pins pins;                       // apps pinned to the bar, leftmost first
+    struct wifi wifi;        // NetworkManager, on the system bus
+    bool wifi_ok;            // wifi is initialized (`wifi = on` and a system bus)
+    struct wifi_panel wifi_panel;
+    bool wifi_dismissed;                     // likewise, the Wi-Fi panel
+    struct pins pins;                        // apps pinned to the bar, leftmost first
     struct portal_chooser wallpaper_chooser; // "Change wallpaper…"'s file dialog, while open
     struct {
         struct tray_item *item; // left button went down on it; nullptr when not pressed
@@ -462,9 +555,18 @@ static int32_t tray_width(struct palkki *p) {
     return n == 0 ? 0 : n * TRAY_SLOT_W + PAD;
 }
 
-/* Window buttons fill [0, task_area_width) of the bar; tray and clock take the rest. */
+/* The Wi-Fi icon sits between the tray and the clock, when there is a wifi device. */
+static int32_t wifi_width(struct palkki *p) {
+    return p->wifi_ok && wifi_present(&p->wifi) ? WIFI_SLOT_W : 0;
+}
+
+static int32_t wifi_slot_x(struct palkki *p, int32_t bar_width) {
+    return bar_width - p->clock_width - wifi_width(p);
+}
+
+/* Window buttons fill [0, task_area_width) of the bar; tray, Wi-Fi and clock take the rest. */
 static int32_t task_area_width(struct palkki *p, int32_t bar_width) {
-    return bar_width - tray_width(p) - p->clock_width;
+    return bar_width - tray_width(p) - wifi_width(p) - p->clock_width;
 }
 
 /* The tray item whose cell is under x on bar b, and that cell's left edge. */
@@ -857,6 +959,8 @@ static void draw_tray(struct palkki *p, struct canvas *c) {
     }
 }
 
+static void draw_wifi(struct palkki *p, struct bar *b, struct canvas *c);
+
 static void draw(struct bar *b, struct canvas *c) {
     struct palkki *p = b->p;
     fill_rect(c, 0, 0, c->width, c->height, p->cfg.background);
@@ -865,6 +969,7 @@ static void draw(struct bar *b, struct canvas *c) {
     }
     draw_toplevels(p, b, c);
     draw_tray(p, c);
+    draw_wifi(p, b, c);
     draw_clock(p, c);
 }
 
@@ -1501,6 +1606,7 @@ static struct xdg_positioner *menu_positioner(struct palkki *p, int k) {
 static const struct xdg_surface_listener menu_surface_listener;
 static const struct xdg_popup_listener menu_popup_listener;
 static void calendar_close(struct palkki *p);
+static void wifi_panel_close(struct palkki *p);
 static void menu_close(struct palkki *p);
 
 /*
@@ -1512,6 +1618,7 @@ static bool popup_prepare(struct palkki *p) {
         return false;
     }
     menu_close(p);
+    wifi_panel_close(p);
     if (p->menu_request.item != nullptr) {
         tray_item_close_menu(p->menu_request.item); // a tray menu still loading: drop it
         p->menu_request.item = nullptr;
@@ -1522,6 +1629,7 @@ static bool popup_prepare(struct palkki *p) {
 static void menu_open_level(struct palkki *p, int k, struct tray_menu_node *node) {
     if (k == 0) {
         calendar_close(p); // one popup holds the grab
+        wifi_panel_close(p);
     }
     struct menu_level *l = &p->menu.levels[k];
     *l = (struct menu_level){.node = node, .hover = -1};
@@ -2210,6 +2318,947 @@ static void calendar_scroll(struct palkki *p, double value) {
     }
 }
 
+/* ---------- Wi-Fi ---------- */
+/*
+ * The Wi-Fi icon between the tray and the clock, and its panel: an xdg_popup of the bar, like
+ * the calendar, drawn here. A header with the radio switch and rescan, a status line, then the
+ * networks. Clicking a row expands it in place to its buttons (Connect or Disconnect, Forget).
+ * Passwords are asked for only when NetworkManager asks palkki, its secret agent: the row then
+ * expands to a password field. Such a request has no input serial to open a grabbing popup with,
+ * so while the panel is closed it shows as a dot on the icon until the user clicks it.
+ *
+ * Layout and hit testing are one walk over the panel (wifi_walk), drawing when given a canvas,
+ * so the two can't disagree. The network list scrolls inside a fixed viewport.
+ */
+
+static bool wifi_hit_is(struct wifi_hit a, enum wifi_target target, int row) {
+    return a.target == target && a.row == row;
+}
+
+static int wifi_level(uint8_t strength) {
+    return strength >= 80 ? 4 : strength >= 55 ? 3 : strength >= 30 ? 2 : strength >= 5 ? 1 : 0;
+}
+
+/* The symbol's look for the device's state: the active network's signal, all dim when not
+ * connected, slashed when Wi-Fi is off, faded while connecting. */
+static void wifi_state_symbol(struct palkki *p, int *level, bool *slash, uint32_t *lit) {
+    const struct wifi_network *n = wifi_active(&p->wifi);
+    *level = 0;
+    *slash = false;
+    *lit = p->cfg.text;
+    switch (wifi_state(&p->wifi)) {
+    case WIFI_UNAVAILABLE:
+        *slash = true;
+        *lit = p->cfg.text_dim;
+        break;
+    case WIFI_DISCONNECTED:
+        break;
+    case WIFI_CONNECTING:
+        *level = n != nullptr ? wifi_level(n->strength) : 4;
+        *lit = p->cfg.text_dim; // not there yet
+        break;
+    case WIFI_CONNECTED:
+        *level = n != nullptr ? wifi_level(n->strength) : 4;
+        break;
+    }
+}
+
+/* Unlit arcs: the text color, faint. */
+static uint32_t wifi_unlit(const struct palkki *p) { return (p->cfg.text & 0xffffff) | 0x50000000; }
+
+static void draw_wifi(struct palkki *p, struct bar *b, struct canvas *c) {
+    if (wifi_width(p) == 0) {
+        return;
+    }
+    int32_t x = wifi_slot_x(p, c->width);
+    int32_t y = 1 + PAD;
+    int32_t h = c->height - y - PAD;
+    if (p->wifi_panel.open && p->wifi_panel.bar == b) {
+        fill_rounded_rect(c, x, y, WIFI_SLOT_W, h, 4, p->cfg.button_active);
+    }
+    int level;
+    bool slash;
+    uint32_t lit;
+    wifi_state_symbol(p, &level, &slash, &lit);
+    draw_wifi_signal(c, x + (WIFI_SLOT_W - TRAY_ICON_SIZE) / 2, y + (h - TRAY_ICON_SIZE) / 2,
+                     TRAY_ICON_SIZE, level, slash, lit, wifi_unlit(p));
+    if (p->wifi.request.call != nullptr && !p->wifi_panel.open) {
+        // NM waits for a password: the panel shows the field when opened
+        fill_rounded_rect(c, x + WIFI_SLOT_W - 9, y + 1, 7, 7, 4, p->cfg.accent);
+    }
+}
+
+/* ---------- Wi-Fi panel layout ---------- */
+
+/* The minimum length of the secret asked for: WPA passphrases are 8 to 63 characters. */
+static size_t wifi_secret_min(const struct palkki *p) {
+    const char *key = p->wifi.request.key;
+    return key != nullptr && strcmp(key, "psk") == 0 ? 8 : 1;
+}
+
+/* The row a pending password request belongs to: an index into the networks, -1 if its
+ * network isn't in the list (it gets a row of its own at the top), -2 if nothing is asked. */
+static int wifi_prompt_row(const struct palkki *p) {
+    const struct wifi *w = &p->wifi;
+    if (w->request.call == nullptr) {
+        return -2;
+    }
+    for (size_t i = 0; i < w->network_count; i++) {
+        if (strcmp(w->networks[i].ssid, w->request.ssid) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static bool wifi_row_expanded(const struct palkki *p, size_t i) {
+    const char *e = p->wifi_panel.expanded;
+    const struct wifi_network *n = &p->wifi.networks[i];
+    return e != nullptr && !n->enterprise && !n->gone && strcmp(e, n->ssid) == 0;
+}
+
+static int32_t wifi_prompt_h(const struct palkki *p) {
+    return (p->wifi.request.retry ? WIFI_ERROR_H : 0) + WIFI_FIELD_H + 2 * WIFI_GAP +
+           WIFI_BUTTON_H + WIFI_GAP;
+}
+
+static constexpr int32_t WIFI_ACTIONS_H = WIFI_BUTTON_H + 2 * WIFI_GAP;
+static constexpr int32_t WIFI_LIST_TOP = WIFI_PAD + WIFI_HEADER_H + WIFI_STATUS_H + 1;
+
+/* One pass over the panel: measures it, hit-tests (hx, hy), and draws when c is set. */
+struct wifi_walk {
+    struct palkki *p;
+    struct canvas *c;   // the whole panel; nullptr to only measure and hit-test
+    struct canvas list; // the list's viewport within it, drawn scrolled
+    double hx, hy;      // the point to hit-test, in panel coordinates; hx < 0: none
+    struct wifi_hit hit;
+    int32_t view_h;               // the viewport's height (when drawing or hit-testing)
+    int32_t content_h;            // the list's whole height (measured)
+    int32_t prompt_y0, prompt_y1; // the password field's row in list coordinates; -1: none
+};
+
+static bool in_rect(double x, double y, int32_t rx, int32_t ry, int32_t rw, int32_t rh) {
+    return x >= rx && x < rx + rw && y >= ry && y < ry + rh;
+}
+
+/* A list element at (x, y, w, h) in list coordinates: hit-tests it, true if the caller should
+ * draw it (on wk->list, at y - scroll). */
+static bool walk_list_item(struct wifi_walk *wk, int32_t x, int32_t y, int32_t w, int32_t h,
+                           enum wifi_target target, int row) {
+    double ly = wk->hy - WIFI_LIST_TOP;
+    if (target != WT_NONE && wk->hx >= 0 && ly >= 0 && ly < wk->view_h &&
+        in_rect(wk->hx, ly + wk->p->wifi_panel.scroll, x, y, w, h)) {
+        wk->hit = (struct wifi_hit){target, row};
+    }
+    return wk->c != nullptr;
+}
+
+/* a mixed toward b by t (0-255), straight colors, alpha too. */
+static uint32_t mix_color(uint32_t a, uint32_t b, uint32_t t) {
+    uint32_t out = 0;
+    for (int shift = 0; shift < 32; shift += 8) {
+        uint32_t ca = (a >> shift) & 0xff, cb = (b >> shift) & 0xff;
+        out |= ((ca * (255 - t) + cb * t) / 255) << shift;
+    }
+    return out;
+}
+
+/* A button in the list, its right edge at right: returns its left edge. */
+static int32_t walk_button(struct wifi_walk *wk, int32_t right, int32_t y, const char *label,
+                           enum wifi_target target, int row, bool primary, bool enabled) {
+    struct palkki *p = wk->p;
+    int32_t w = text_width(&p->font, label) + 28;
+    w = w < 84 ? 84 : w;
+    int32_t x = right - w;
+    if (walk_list_item(wk, x, y, w, WIFI_BUTTON_H, enabled ? target : WT_NONE, row)) {
+        bool hover = enabled && wifi_hit_is(p->wifi_panel.hover, target, row);
+        // Buttons sit on the open row, which is `button`. They are that mixed toward the text
+        // color, and more so when hovered, not `button_active`: a theme (matugen's) may make
+        // that darker than `button`, and the button would sink into the row instead.
+        uint32_t fill = primary && enabled ? p->cfg.accent : p->cfg.button;
+        fill = mix_color(fill, p->cfg.text, primary && enabled ? hover ? 70 : 0 : hover ? 60 : 25);
+        int32_t sy = y - p->wifi_panel.scroll;
+        fill_rounded_rect(&wk->list, x, sy, w, WIFI_BUTTON_H, 6, fill);
+        uint32_t fg = !enabled  ? p->cfg.text_dim
+                      : primary ? p->cfg.background | 0xff000000
+                                : p->cfg.text;
+        draw_text_centered(&wk->list, &p->font, x, sy, w, WIFI_BUTTON_H, label, fg);
+    }
+    return x;
+}
+
+/* A small padlock, w x h about 9 x 11, its top left at (x, y). */
+static void draw_lock(struct canvas *c, int32_t x, int32_t y, uint32_t color) {
+    fill_rect(c, x + 2, y, 5, 1, color);
+    fill_rect(c, x + 1, y + 1, 1, 4, color);
+    fill_rect(c, x + 7, y + 1, 1, 4, color);
+    fill_rounded_rect(c, x, y + 5, 9, 7, 2, color);
+}
+
+/* The password field and its buttons, at list y within width (x0, x0 + w). */
+static void walk_prompt(struct wifi_walk *wk, int32_t x0, int32_t w, int32_t y, int row) {
+    struct palkki *p = wk->p;
+    struct wifi_panel *wp = &p->wifi_panel;
+    wk->prompt_y0 = y - WIFI_ROW_H;
+    wk->prompt_y1 = y + wifi_prompt_h(p);
+    if (p->wifi.request.retry) {
+        if (wk->c != nullptr) {
+            draw_text(&wk->list, small_font(p), x0, y - wp->scroll, WIFI_ERROR_H, w,
+                      "Wrong password, try again", p->cfg.accent);
+        }
+        y += WIFI_ERROR_H;
+    }
+    y += WIFI_GAP;
+    if (walk_list_item(wk, x0, y, w, WIFI_FIELD_H, WT_FIELD, row)) {
+        int32_t sy = y - wp->scroll;
+        fill_rounded_rect(&wk->list, x0, sy, w, WIFI_FIELD_H, 6, p->cfg.accent);
+        fill_rounded_rect(&wk->list, x0 + 1, sy + 1, w - 2, WIFI_FIELD_H - 2, 5,
+                          p->cfg.background | 0xff000000);
+    }
+    // "Show"/"Hide" at the field's right end
+    const char *show_label = wp->show_password ? "Hide" : "Show";
+    int32_t show_w = text_width(small_font(p), show_label) + 16;
+    int32_t show_x = x0 + w - show_w - 3;
+    if (walk_list_item(wk, show_x, y + 3, show_w, WIFI_FIELD_H - 6, WT_SHOW, row)) {
+        int32_t sy = y + 3 - wp->scroll;
+        if (wifi_hit_is(wp->hover, WT_SHOW, row)) {
+            fill_rounded_rect(&wk->list, show_x, sy, show_w, WIFI_FIELD_H - 6, 4,
+                              p->cfg.button_active);
+        }
+        draw_text_centered(&wk->list, small_font(p), show_x, sy, show_w, WIFI_FIELD_H - 6,
+                           show_label, p->cfg.text_dim);
+    }
+    if (wk->c != nullptr) {
+        // the text, or a dot per character; the end of it when it doesn't fit
+        char masked[WIFI_PASSWORD_MAX * 3 + 1];
+        const char *text = wp->password;
+        if (!wp->show_password) {
+            size_t n = 0, chars = 0;
+            for (size_t i = 0; i < wp->password_len; i++) {
+                chars += (wp->password[i] & 0xc0) != 0x80;
+            }
+            for (size_t i = 0; i < chars; i++) {
+                memcpy(masked + n, "•", 3);
+                n += 3;
+            }
+            masked[n] = '\0';
+            text = masked;
+        }
+        int32_t tx = x0 + 10, avail = show_x - tx - 6;
+        while (*text != '\0' && text_width(&p->font, text) > avail) {
+            text++;
+            while ((*text & 0xc0) == 0x80) {
+                text++;
+            }
+        }
+        int32_t sy = y - wp->scroll;
+        bool selected = wp->password_selected && wp->password_len > 0;
+        if (selected) {
+            // opaque, mixed from the field's own color: a translucent fill would cut through it
+            fill_rounded_rect(&wk->list, tx - 2, sy + 5, text_width(&p->font, text) + 4,
+                              WIFI_FIELD_H - 10, 3,
+                              mix_color(p->cfg.background | 0xff000000, p->cfg.accent, 110));
+        }
+        if (*text == '\0' && wp->password_len == 0) {
+            draw_text(&wk->list, &p->font, tx, sy, WIFI_FIELD_H, avail, "Password",
+                      p->cfg.text_dim);
+        } else {
+            draw_text(&wk->list, &p->font, tx, sy, WIFI_FIELD_H, avail, text, p->cfg.text);
+        }
+        if (!selected) {
+            int32_t caret = tx + (wp->password_len == 0 ? 0 : text_width(&p->font, text) + 1);
+            fill_rect(&wk->list, caret, sy + 7, 1, WIFI_FIELD_H - 14, p->cfg.text);
+        }
+        if (!wp->show_password) {
+            explicit_bzero(masked, sizeof(masked)); // its length is the password's
+        }
+    }
+    y += WIFI_FIELD_H + WIFI_GAP;
+    int32_t right = x0 + w;
+    right = walk_button(wk, right, y, "Connect", WT_SUBMIT, row, true,
+                        wp->password_len >= wifi_secret_min(p)) -
+            WIFI_GAP;
+    walk_button(wk, right, y, "Cancel", WT_CANCEL, row, false, true);
+}
+
+/* A network's row at list y: its icon, name, what it is, and when expanded its buttons or the
+ * password field. Returns the row's height. */
+static int32_t walk_row(struct wifi_walk *wk, int32_t y, int row, const struct wifi_network *n,
+                        const char *ssid, bool prompt) {
+    struct palkki *p = wk->p;
+    struct wifi_panel *wp = &p->wifi_panel;
+    bool expanded = prompt || (n != nullptr && wifi_row_expanded(p, (size_t)row));
+    int32_t h = WIFI_ROW_H + (prompt ? wifi_prompt_h(p) : expanded ? WIFI_ACTIONS_H : 0);
+    int32_t x0 = WIFI_PAD, w = WIFI_W - 2 * WIFI_PAD;
+    bool clickable = n != nullptr && !n->enterprise && !n->gone && !prompt;
+    bool dim = n != nullptr && (n->enterprise || n->gone);
+    walk_list_item(wk, x0, y, w, WIFI_ROW_H, clickable ? WT_ROW : WT_NONE, row);
+    if (wk->c != nullptr) {
+        int32_t sy = y - wp->scroll;
+        if (expanded) {
+            fill_rounded_rect(&wk->list, x0, sy, w, h, 8, p->cfg.button);
+        }
+        // an open row keeps one color: lighting its top part as the pointer passes would make
+        // the row seem to change under its buttons
+        if (clickable && !expanded && wifi_hit_is(wp->hover, WT_ROW, row)) {
+            fill_rounded_rect(&wk->list, x0, sy, w, WIFI_ROW_H, 8, p->cfg.button_active);
+        }
+        int level = n != nullptr ? wifi_level(n->strength) : 0;
+        uint32_t lit = dim ? p->cfg.text_dim : p->cfg.text;
+        draw_wifi_signal(&wk->list, x0 + 8, sy + (WIFI_ROW_H - WIFI_ICON_SIZE) / 2, WIFI_ICON_SIZE,
+                         level, false, lit, wifi_unlit(p));
+        int32_t tx = x0 + 8 + WIFI_ICON_SIZE + 10;
+        int32_t tw = x0 + w - tx - 24;
+        bool active = n != nullptr && n->active;
+        draw_text(&wk->list, &p->font, tx, sy + 4, 18, tw, ssid,
+                  dim ? p->cfg.text_dim : p->cfg.text);
+        const char *what;
+        if (n == nullptr) {
+            what = "Asks for a password";
+        } else if (n->gone) {
+            what = "Out of range"; // kept in its place until the panel closes
+        } else if (n->enterprise) {
+            what = "Enterprise (not supported)";
+        } else if (active) {
+            what = wifi_state(&p->wifi) == WIFI_CONNECTED ? "Connected" : "Connecting…";
+        } else if (n->saved) {
+            what = "Saved";
+        } else {
+            what = n->secured ? "Secured" : "Open";
+        }
+        draw_text(&wk->list, small_font(p), tx, sy + 22, 16, tw, what,
+                  active ? p->cfg.accent : p->cfg.text_dim);
+        if (n == nullptr || (n->secured && !n->gone)) {
+            draw_lock(&wk->list, x0 + w - 20, sy + (WIFI_ROW_H - 12) / 2, p->cfg.text_dim);
+        }
+    }
+    int32_t ey = y + WIFI_ROW_H;
+    if (prompt) {
+        walk_prompt(wk, x0 + 10, w - 20, ey, row);
+    } else if (expanded) {
+        int32_t right = x0 + w - 10, by = ey + WIFI_GAP / 2;
+        if (n->active) {
+            right = walk_button(wk, right, by, "Disconnect", WT_DISCONNECT, row, false, true);
+        } else {
+            right = walk_button(wk, right, by, "Connect", WT_CONNECT, row, true, true);
+        }
+        if (n->saved) {
+            walk_button(wk, right - WIFI_GAP, by, "Forget", WT_FORGET, row, false, true);
+        }
+    }
+    return h;
+}
+
+static double monotonic_seconds(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+/* The rescan button's square in the panel, left of the switch. */
+static void wifi_rescan_box(int32_t *x, int32_t *y, int32_t *size) {
+    *size = WIFI_HEADER_H - 6;
+    *x = WIFI_W - WIFI_PAD - 4 - WIFI_SWITCH_W - 10 - *size;
+    *y = WIFI_PAD + 3;
+}
+
+/* The rescan button over the panel's background: its hover circle and the icon, turned by the
+ * time since the scan started. All of it is inside its square, so a spin frame redraws just
+ * this. */
+static void wifi_draw_rescan(struct palkki *p, struct canvas *c) {
+    struct wifi_panel *wp = &p->wifi_panel;
+    int32_t x, y, rs;
+    wifi_rescan_box(&x, &y, &rs);
+    if (wifi_hit_is(wp->hover, WT_RESCAN, -1)) {
+        // toward the text color, like the panel's buttons (`button_active` may be darker)
+        fill_rounded_rect(c, x, y, rs, rs, rs / 2, mix_color(p->cfg.background, p->cfg.text, 40));
+    }
+    float turn = 0;
+    if (wp->spinning) {
+        double t = (monotonic_seconds() - wp->spin_since) / WIFI_SPIN_PERIOD;
+        turn = (float)(t - floor(t));
+    }
+    int32_t icon = 18;
+    // dim only when a scan runs but the spin gave up on it
+    draw_refresh(c, x + (rs - icon) / 2, y + (rs - icon) / 2, icon, turn,
+                 p->wifi.scanning && !wp->spinning ? p->cfg.text_dim : p->cfg.text);
+}
+
+/* The header, status line and list. */
+static void wifi_walk(struct wifi_walk *wk) {
+    struct palkki *p = wk->p;
+    struct wifi *w = &p->wifi;
+    struct wifi_panel *wp = &p->wifi_panel;
+    wk->hit = (struct wifi_hit){WT_NONE, -1};
+    wk->prompt_y0 = wk->prompt_y1 = -1;
+
+    // header: "Wi-Fi", then rescan and the switch at the right
+    int32_t hy = WIFI_PAD;
+    int32_t sw_x = WIFI_W - WIFI_PAD - 4 - WIFI_SWITCH_W;
+    int32_t sw_y = hy + (WIFI_HEADER_H - WIFI_SWITCH_H) / 2;
+    int32_t rs, rs_x, rs_y;
+    wifi_rescan_box(&rs_x, &rs_y, &rs);
+    if (wk->hx >= 0) {
+        if (in_rect(wk->hx, wk->hy, sw_x - 4, hy, WIFI_SWITCH_W + 8, WIFI_HEADER_H)) {
+            wk->hit = (struct wifi_hit){WT_SWITCH, -1};
+        } else if (w->enabled && in_rect(wk->hx, wk->hy, rs_x, rs_y, rs, rs)) {
+            wk->hit = (struct wifi_hit){WT_RESCAN, -1};
+        }
+    }
+    if (wk->c != nullptr) {
+        struct canvas *c = wk->c;
+        draw_text(c, &p->font, WIFI_PAD + 6, hy, WIFI_HEADER_H, 120, "Wi-Fi", p->cfg.text);
+        if (w->enabled) {
+            wifi_draw_rescan(p, c);
+        }
+        uint32_t track = w->enabled ? p->cfg.accent : p->cfg.button;
+        fill_rounded_rect(c, sw_x, sw_y, WIFI_SWITCH_W, WIFI_SWITCH_H, WIFI_SWITCH_H / 2, track);
+        if (wifi_hit_is(wp->hover, WT_SWITCH, -1)) {
+            blend_rect(c, sw_x + WIFI_SWITCH_H / 2, sw_y, WIFI_SWITCH_W - WIFI_SWITCH_H, 1,
+                       p->cfg.text, 60);
+        }
+        int32_t knob = WIFI_SWITCH_H - 6;
+        int32_t kx = w->enabled ? sw_x + WIFI_SWITCH_W - 3 - knob : sw_x + 3;
+        fill_rounded_rect(c, kx, sw_y + 3, knob, knob, knob / 2,
+                          w->enabled ? p->cfg.background | 0xff000000 : p->cfg.text_dim);
+
+        // status line
+        char status[192];
+        const struct wifi_network *active = wifi_active(w);
+        switch (wifi_state(w)) {
+        case WIFI_UNAVAILABLE:
+            snprintf(status, sizeof(status), "%s", w->enabled ? "Unavailable" : "Off");
+            break;
+        case WIFI_DISCONNECTED:
+            snprintf(status, sizeof(status), "Not connected");
+            break;
+        case WIFI_CONNECTING:
+            snprintf(status, sizeof(status), "Connecting to %s…",
+                     active != nullptr ? active->ssid : "a network");
+            break;
+        case WIFI_CONNECTED:
+            snprintf(status, sizeof(status), "Connected to %s",
+                     active != nullptr ? active->ssid : "a network");
+            break;
+        }
+        draw_text(c, small_font(p), WIFI_PAD + 6, hy + WIFI_HEADER_H, WIFI_STATUS_H,
+                  WIFI_W - 2 * WIFI_PAD - 12, status, p->cfg.text_dim);
+        fill_rect(c, WIFI_PAD, WIFI_LIST_TOP - 1, WIFI_W - 2 * WIFI_PAD, 1, p->cfg.button);
+    }
+
+    // the list
+    int prompt_row = wifi_prompt_row(p);
+    int32_t y = WIFI_GAP;
+    if (prompt_row == -1) {
+        y += walk_row(wk, y, -1, nullptr, w->request.ssid, true);
+    }
+    if (w->enabled) {
+        for (size_t i = 0; i < w->network_count; i++) {
+            y +=
+                walk_row(wk, y, (int)i, &w->networks[i], w->networks[i].ssid, prompt_row == (int)i);
+        }
+    }
+    if (y == WIFI_GAP) {
+        // nothing to list: say why
+        const char *msg = !w->enabled ? "Wi-Fi is off" : w->scanning ? "Scanning…" : "No networks";
+        if (wk->c != nullptr) {
+            draw_text_centered(&wk->list, &p->font, 0, y - wp->scroll, WIFI_W, WIFI_ROW_H, msg,
+                               p->cfg.text_dim);
+        }
+        y += WIFI_ROW_H;
+    }
+    wk->content_h = y + WIFI_GAP;
+}
+
+/*
+ * Measures the list (without drawing), keeps the scroll in range and the password field in
+ * view when asked to, and returns the panel's height. That height doesn't depend on the list:
+ * the popup sits above the bar, so a list growing as scan results come in would grow the panel
+ * upward and move every row under the pointer, and a click meant for one network would land on
+ * another. The list scrolls in a viewport of eight rows instead.
+ */
+static int32_t wifi_panel_layout(struct palkki *p, struct wifi_walk *wk) {
+    struct wifi_panel *wp = &p->wifi_panel;
+    *wk = (struct wifi_walk){.p = p, .hx = -1};
+    wifi_walk(wk);
+    int32_t max_view = WIFI_VISIBLE_ROWS * WIFI_ROW_H + 2 * WIFI_GAP; // the list's own padding
+    wk->view_h = max_view;
+    if (wp->reveal && wk->prompt_y0 >= 0) {
+        if (wk->prompt_y1 > wp->scroll + wk->view_h) {
+            wp->scroll = wk->prompt_y1 - wk->view_h;
+        }
+        if (wk->prompt_y0 < wp->scroll) {
+            wp->scroll = wk->prompt_y0;
+        }
+    }
+    wp->reveal = false;
+    int32_t max_scroll = wk->content_h > wk->view_h ? wk->content_h - wk->view_h : 0;
+    wp->scroll = wp->scroll > max_scroll ? max_scroll : wp->scroll < 0 ? 0 : wp->scroll;
+    return WIFI_LIST_TOP + wk->view_h + WIFI_PAD;
+}
+
+static struct wifi_hit wifi_panel_hit(struct palkki *p, double x, double y) {
+    struct wifi_walk wk;
+    wifi_panel_layout(p, &wk);
+    if (x < 0 || y < 0 || x >= WIFI_W || y >= p->wifi_panel.height) {
+        return (struct wifi_hit){WT_NONE, -1};
+    }
+    wk.hx = x;
+    wk.hy = y;
+    wifi_walk(&wk);
+    return wk.hit;
+}
+
+/* ---------- Wi-Fi panel surface ---------- */
+
+static struct xdg_positioner *wifi_positioner(struct palkki *p, int32_t height) {
+    struct wifi_panel *wp = &p->wifi_panel;
+    struct xdg_positioner *pos = xdg_wm_base_create_positioner(p->wm_base);
+    xdg_positioner_set_size(pos, WIFI_W, height);
+    // above the icon, right edges lined up (the clock is to its right)
+    xdg_positioner_set_anchor_rect(pos, wifi_slot_x(p, (int32_t)wp->bar->width), 0, WIFI_SLOT_W, 1);
+    xdg_positioner_set_anchor(pos, XDG_POSITIONER_ANCHOR_TOP_RIGHT);
+    xdg_positioner_set_gravity(pos, XDG_POSITIONER_GRAVITY_TOP_LEFT);
+    xdg_positioner_set_offset(pos, 0, -THUMB_GAP);
+    xdg_positioner_set_constraint_adjustment(pos, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X |
+                                                      XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y |
+                                                      XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X |
+                                                      XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y);
+    return pos;
+}
+
+/* The panel's background: translucent like the bar, unless `wifi_transparency = off`. */
+static uint32_t wifi_panel_bg(const struct palkki *p, bool *translucent) {
+    uint32_t opaque_bg = p->cfg.background | 0xff000000;
+    *translucent = p->cfg.wifi_transparency && opaque_bg != p->cfg.background;
+    return *translucent ? p->cfg.background : opaque_bg;
+}
+
+/* Starts or stops the spin as NM's scan starts and ends (or runs too long). */
+static void wifi_spin_update(struct palkki *p) {
+    struct wifi_panel *wp = &p->wifi_panel;
+    bool scanning = p->wifi.scanning && p->wifi.enabled;
+    if (!scanning) {
+        wp->spinning = false;
+        wp->spin_timed_out = false;
+    } else if (!wp->spinning && !wp->spin_timed_out) {
+        wp->spinning = true;
+        wp->spin_since = monotonic_seconds();
+    } else if (wp->spinning && monotonic_seconds() - wp->spin_since > WIFI_SPIN_MAX) {
+        wp->spinning = false;
+        wp->spin_timed_out = true;
+    }
+}
+
+static const struct wl_callback_listener wifi_frame_listener;
+
+/* Asks for a frame callback for the commit that follows, when the icon is spinning. */
+static void wifi_spin_request_frame(struct palkki *p) {
+    struct wifi_panel *wp = &p->wifi_panel;
+    if (!wp->spinning || wp->frame != nullptr) {
+        return;
+    }
+    wp->frame = wl_surface_frame(wp->surface);
+    wl_callback_add_listener(wp->frame, &wifi_frame_listener, p);
+}
+
+/* Redraws the panel. */
+static void wifi_panel_draw(struct palkki *p) {
+    struct wifi_panel *wp = &p->wifi_panel;
+    if (!wp->open) {
+        return;
+    }
+    wifi_spin_update(p);
+    struct wifi_walk wk;
+    wifi_panel_layout(p, &wk);
+    if (!wp->configured) {
+        return;
+    }
+    struct palkki_buffer *buf =
+        acquire_free_buffer(wp->buffers, p->shm, WIFI_W, wp->height, nullptr);
+    if (buf == nullptr) {
+        return; // both busy: the next change draws it
+    }
+    struct canvas c = {.pixels = buf->pixels, .width = WIFI_W, .height = wp->height};
+    bool translucent;
+    fill_rect(&c, 0, 0, c.width, c.height, wifi_panel_bg(p, &translucent));
+    wk.c = &c;
+    int32_t view_h = wp->height - WIFI_LIST_TOP - WIFI_PAD;
+    wk.view_h = view_h < 0 ? 0 : view_h;
+    wk.list = (struct canvas){
+        .pixels = c.pixels + (size_t)WIFI_LIST_TOP * WIFI_W, .width = WIFI_W, .height = wk.view_h};
+    wifi_walk(&wk);
+    if (wk.content_h > wk.view_h && wk.view_h > 0) {
+        // scrollbar along the right edge
+        int32_t bar_h = wk.view_h * wk.view_h / wk.content_h;
+        int32_t bar_y = wp->scroll * (wk.view_h - bar_h) / (wk.content_h - wk.view_h);
+        fill_rounded_rect(&wk.list, WIFI_W - 5, bar_y, 3, bar_h, 1, p->cfg.text_dim);
+    }
+    round_corners(&c, p->cfg.corner_radius);
+    surface_blur_update(p, &wp->blur, wp->surface, translucent, WIFI_W, wp->height);
+    wifi_spin_request_frame(p);
+    surface_present(wp->surface, buf);
+    wp->front = buf;
+    wp->buffer_gen[buf - wp->buffers] = ++wp->gen;
+}
+
+/* A spin frame: only the rescan button's square is drawn, damaged and recomposited. */
+static void wifi_panel_spin(struct palkki *p) {
+    struct wifi_panel *wp = &p->wifi_panel;
+    if (!wp->open || !wp->configured || wp->front == nullptr) {
+        return;
+    }
+    struct palkki_buffer *buf =
+        acquire_free_buffer(wp->buffers, p->shm, WIFI_W, wp->height, nullptr);
+    if (buf == nullptr) {
+        return; // both busy (rare with frame callbacks): the next change redraws it all
+    }
+    size_t i = (size_t)(buf - wp->buffers);
+    if (wp->buffer_gen[i] != wp->gen) {
+        // it holds an older full draw (or nothing): catch up with the one on screen, once
+        memcpy(buf->pixels, wp->front->pixels, buf->size);
+        wp->buffer_gen[i] = wp->gen;
+    }
+    struct canvas c = {.pixels = buf->pixels, .width = WIFI_W, .height = wp->height};
+    int32_t x, y, rs;
+    wifi_rescan_box(&x, &y, &rs);
+    bool translucent;
+    fill_rect(&c, x, y, rs, rs, wifi_panel_bg(p, &translucent));
+    wifi_draw_rescan(p, &c);
+    wifi_spin_request_frame(p);
+    wl_surface_attach(wp->surface, buf->wl_buffer, 0, 0);
+    wl_surface_damage_buffer(wp->surface, x, y, rs, rs);
+    wl_surface_commit(wp->surface);
+    buf->busy = true;
+    wp->front = buf;
+}
+
+static void on_wifi_frame(void *data, struct wl_callback *callback,
+                          [[maybe_unused]] uint32_t time) {
+    struct palkki *p = data;
+    struct wifi_panel *wp = &p->wifi_panel;
+    wl_callback_destroy(callback);
+    wp->frame = nullptr;
+    bool was = wp->spinning;
+    wifi_spin_update(p);
+    if (wp->spinning) {
+        wifi_panel_spin(p);
+    } else if (was) {
+        wifi_panel_draw(p); // gave up waiting: the icon stands still, dimmed
+    }
+}
+
+static const struct wl_callback_listener wifi_frame_listener = {.done = on_wifi_frame};
+
+static void wifi_password_clear(struct wifi_panel *wp) {
+    explicit_bzero(wp->password, sizeof(wp->password));
+    wp->password_len = 0;
+    wp->show_password = false;
+    wp->password_selected = false;
+}
+
+static void wifi_panel_close(struct palkki *p) {
+    struct wifi_panel *wp = &p->wifi_panel;
+    if (!wp->open) {
+        return;
+    }
+    bool cancel = wp->request_seen && p->wifi.request.call != nullptr;
+    if (p->pointer_surface == wp->surface) {
+        p->pointer_surface = nullptr;
+    }
+    if (p->keyboard_surface == wp->surface) {
+        p->keyboard_surface = nullptr;
+    }
+    surface_blur_destroy(&wp->blur);
+    if (wp->frame != nullptr) {
+        wl_callback_destroy(wp->frame);
+    }
+    xdg_popup_destroy(wp->popup);
+    xdg_surface_destroy(wp->xdg_surface);
+    wl_surface_destroy(wp->surface);
+    for (int i = 0; i < BUFFER_COUNT; i++) {
+        buffer_destroy(&wp->buffers[i]);
+    }
+    free(wp->expanded);
+    wifi_password_clear(wp);
+    *wp = (struct wifi_panel){};
+    wifi_hold_order(&p->wifi, false); // sorted again for the next time
+    if (cancel) {
+        // the user saw the question and closed the panel: that's no (and NM stops waiting)
+        wifi_secrets_cancel(&p->wifi);
+    }
+    schedule_redraw(p);
+}
+
+static void on_wifi_surface_configure(void *data, struct xdg_surface *xdg_surface,
+                                      uint32_t serial) {
+    struct palkki *p = data;
+    xdg_surface_ack_configure(xdg_surface, serial);
+    p->wifi_panel.configured = true;
+    wifi_panel_draw(p);
+}
+
+static const struct xdg_surface_listener wifi_surface_listener = {
+    .configure = on_wifi_surface_configure,
+};
+
+static void on_wifi_popup_configure([[maybe_unused]] void *data,
+                                    [[maybe_unused]] struct xdg_popup *popup,
+                                    [[maybe_unused]] int32_t x, [[maybe_unused]] int32_t y,
+                                    [[maybe_unused]] int32_t width,
+                                    [[maybe_unused]] int32_t height) {}
+
+static void on_wifi_popup_done(void *data, [[maybe_unused]] struct xdg_popup *popup) {
+    struct palkki *p = data;
+    // a click outside closed it: if that was the icon, stay closed (as the calendar does)
+    p->wifi_dismissed = !p->wifi_panel.closing;
+    wifi_panel_close(p);
+}
+
+static void on_wifi_popup_repositioned([[maybe_unused]] void *data,
+                                       [[maybe_unused]] struct xdg_popup *popup,
+                                       [[maybe_unused]] uint32_t token) {}
+
+static const struct xdg_popup_listener wifi_popup_listener = {
+    .configure = on_wifi_popup_configure,
+    .popup_done = on_wifi_popup_done,
+    .repositioned = on_wifi_popup_repositioned,
+};
+
+/* A pending password request is shown in the panel: its row expanded to the field. */
+static void wifi_panel_show_request(struct palkki *p) {
+    struct wifi_panel *wp = &p->wifi_panel;
+    if (p->wifi.request.call == nullptr) {
+        return;
+    }
+    replace_str(&wp->expanded, p->wifi.request.ssid);
+    wp->request_seen = true;
+    wp->reveal = true;
+}
+
+static void wifi_panel_open(struct palkki *p, struct bar *b, uint32_t serial) {
+    if (!popup_prepare(p)) {
+        return;
+    }
+    calendar_close(p);
+    thumbnail_hide(p);
+    struct wifi_panel *wp = &p->wifi_panel;
+    *wp = (struct wifi_panel){.open = true, .bar = b, .hover = {WT_NONE, -1}};
+    wifi_panel_show_request(p);
+    struct wifi_walk wk;
+    wp->height = wifi_panel_layout(p, &wk);
+    wp->surface = wl_compositor_create_surface(p->compositor);
+    wp->xdg_surface = xdg_wm_base_get_xdg_surface(p->wm_base, wp->surface);
+    xdg_surface_add_listener(wp->xdg_surface, &wifi_surface_listener, p);
+    struct xdg_positioner *pos = wifi_positioner(p, wp->height);
+    wp->popup = xdg_surface_get_popup(wp->xdg_surface, nullptr, pos);
+    xdg_positioner_destroy(pos);
+    xdg_popup_add_listener(wp->popup, &wifi_popup_listener, p);
+    zwlr_layer_surface_v1_get_popup(b->layer_surface, wp->popup);
+    xdg_popup_grab(wp->popup, p->seat, serial);
+    wl_surface_commit(wp->surface); // no buffer yet: attached on configure
+    // rows stay where they are while it is open: a scan re-sorting them (by signal) would move
+    // the one about to be clicked
+    wifi_hold_order(&p->wifi, true);
+    wifi_scan(&p->wifi);
+    schedule_redraw(p); // light the icon
+}
+
+static void wifi_panel_hover(struct palkki *p, double x, double y) {
+    struct wifi_hit hit = x < 0 ? (struct wifi_hit){WT_NONE, -1} : wifi_panel_hit(p, x, y);
+    if (!wifi_hit_is(hit, p->wifi_panel.hover.target, p->wifi_panel.hover.row)) {
+        p->wifi_panel.hover = hit;
+        wifi_panel_draw(p);
+    }
+}
+
+static void wifi_submit(struct palkki *p) {
+    struct wifi_panel *wp = &p->wifi_panel;
+    if (p->wifi.request.call == nullptr || wp->password_len < wifi_secret_min(p)) {
+        return;
+    }
+    wifi_secrets_reply(&p->wifi, wp->password); // wipes it
+    wifi_password_clear(wp);
+}
+
+static void wifi_panel_click(struct palkki *p, double x, double y) {
+    struct wifi_panel *wp = &p->wifi_panel;
+    struct wifi_hit hit = wifi_panel_hit(p, x, y);
+    const struct wifi_network *n = hit.row >= 0 && (size_t)hit.row < p->wifi.network_count
+                                       ? &p->wifi.networks[hit.row]
+                                       : nullptr;
+    switch (hit.target) {
+    case WT_SWITCH:
+        wifi_set_enabled(&p->wifi, !p->wifi.enabled);
+        break;
+    case WT_RESCAN:
+        wifi_scan(&p->wifi);
+        break;
+    case WT_ROW:
+        if (n != nullptr && wp->expanded != nullptr && strcmp(wp->expanded, n->ssid) == 0) {
+            replace_str(&wp->expanded, nullptr);
+        } else if (n != nullptr) {
+            replace_str(&wp->expanded, n->ssid);
+            wp->reveal = true;
+        }
+        break;
+    case WT_CONNECT:
+        if (n != nullptr) {
+            wifi_connect(&p->wifi, n->ssid);
+        }
+        break;
+    case WT_DISCONNECT:
+        wifi_disconnect(&p->wifi);
+        break;
+    case WT_FORGET:
+        if (n != nullptr) {
+            wifi_forget(&p->wifi, n->ssid);
+            replace_str(&wp->expanded, nullptr);
+        }
+        break;
+    case WT_SHOW:
+        wp->show_password = !wp->show_password;
+        break;
+    case WT_CANCEL:
+        wifi_password_clear(wp);
+        wifi_secrets_cancel(&p->wifi);
+        break;
+    case WT_SUBMIT:
+        wifi_submit(p);
+        break;
+    case WT_FIELD:
+        if (!wp->password_selected) {
+            return;
+        }
+        wp->password_selected = false; // a click in the field drops Ctrl+A's selection
+        break;
+    case WT_NONE:
+        return;
+    }
+    wp->hover = wifi_panel_hit(p, x, y); // the layout may have moved under the pointer
+    wifi_panel_draw(p);
+}
+
+/* Scrolls the list by px (wheel notches arrive as rows). */
+static void wifi_panel_scroll(struct palkki *p, double px) {
+    struct wifi_panel *wp = &p->wifi_panel;
+    int32_t old = wp->scroll;
+    wp->scroll += (int32_t)px;
+    struct wifi_walk wk;
+    wifi_panel_layout(p, &wk); // clamps it
+    if (wp->scroll != old) {
+        wp->hover = wifi_panel_hit(p, p->pointer_x, p->pointer_y);
+        wifi_panel_draw(p);
+    }
+}
+
+static void wifi_password_append(struct wifi_panel *wp, const char *utf8) {
+    size_t n = strlen(utf8);
+    if (wp->password_len + n < sizeof(wp->password)) {
+        memcpy(wp->password + wp->password_len, utf8, n);
+        wp->password_len += n;
+        wp->password[wp->password_len] = '\0';
+    }
+}
+
+/* A key pressed (or repeating) while the panel has the keyboard. */
+static void wifi_panel_key(struct palkki *p, xkb_keysym_t sym, const char *utf8, bool ctrl) {
+    struct wifi_panel *wp = &p->wifi_panel;
+    bool asking = p->wifi.request.call != nullptr && wp->request_seen;
+    if (sym == XKB_KEY_Escape) {
+        if (asking) {
+            wifi_password_clear(wp);
+            wifi_secrets_cancel(&p->wifi);
+        } else {
+            wifi_panel_close(p);
+        }
+        return;
+    }
+    if (!asking) {
+        return;
+    }
+    if ((sym >= XKB_KEY_Shift_L && sym <= XKB_KEY_Hyper_R) || sym == XKB_KEY_ISO_Level3_Shift ||
+        sym == XKB_KEY_ISO_Level5_Shift || sym == XKB_KEY_Mode_switch) {
+        return; // a modifier on its own: Shift before a capital mustn't drop the selection
+    }
+    bool selected = wp->password_selected;
+    wp->password_selected = false; // any key but Ctrl+A drops the selection
+    bool printable = !ctrl && (unsigned char)utf8[0] >= 0x20 && utf8[0] != 0x7f;
+    if (ctrl && (sym == XKB_KEY_a || sym == XKB_KEY_A)) {
+        wp->password_selected = wp->password_len > 0;
+    } else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
+        wifi_submit(p);
+    } else if ((ctrl && (sym == XKB_KEY_BackSpace || sym == XKB_KEY_u || sym == XKB_KEY_U)) ||
+               (selected && (sym == XKB_KEY_BackSpace || sym == XKB_KEY_Delete || printable))) {
+        // cleared; a character typed over the selection is then appended below
+        explicit_bzero(wp->password, sizeof(wp->password));
+        wp->password_len = 0;
+        if (printable) {
+            wifi_password_append(wp, utf8);
+        }
+    } else if (sym == XKB_KEY_BackSpace) {
+        while (wp->password_len > 0 && (wp->password[wp->password_len - 1] & 0xc0) == 0x80) {
+            wp->password[--wp->password_len] = '\0';
+        }
+        if (wp->password_len > 0) {
+            wp->password[--wp->password_len] = '\0';
+        }
+    } else if (printable) {
+        wifi_password_append(wp, utf8);
+    } else if (!selected) {
+        return; // nothing changed
+    }
+    wifi_panel_draw(p);
+}
+
+/* ---------- Wi-Fi callbacks ---------- */
+
+static void on_wifi_changed(void *data) {
+    struct palkki *p = data;
+    schedule_redraw(p);
+    update_hover(p); // the icon appearing moves the window buttons
+    wifi_panel_draw(p);
+}
+
+static void on_wifi_request(void *data) {
+    struct palkki *p = data;
+    struct wifi_panel *wp = &p->wifi_panel;
+    wifi_password_clear(wp); // a new question, or none
+    if (p->wifi.request.call != nullptr && wp->open) {
+        wifi_panel_show_request(p);
+    } else if (p->wifi.request.call == nullptr) {
+        wp->request_seen = false;
+    }
+    schedule_redraw(p); // the dot
+    wifi_panel_draw(p);
+}
+
+static const struct wifi_listener wifi_listener = {
+    .changed = on_wifi_changed,
+    .request = on_wifi_request,
+};
+
+static void wifi_start(struct palkki *p) {
+    if (p->wifi_ok || !p->cfg.wifi) {
+        return;
+    }
+    p->wifi_ok = wifi_init(&p->wifi, &wifi_listener, p);
+    schedule_redraw(p);
+    update_hover(p);
+}
+
+static void wifi_stop(struct palkki *p) {
+    if (!p->wifi_ok) {
+        return;
+    }
+    wifi_panel_close(p);
+    p->wifi_dismissed = false;
+    wifi_finish(&p->wifi);
+    p->wifi_ok = false;
+    schedule_redraw(p);
+    update_hover(p);
+}
+
 /* Left click on a pinned app's button when it has no windows: start it. */
 static void launcher_click(const char *app_id) {
     struct app_actions actions;
@@ -2334,7 +3383,8 @@ static void on_pointer_enter(void *data, [[maybe_unused]] struct wl_pointer *poi
     struct bar *b = bar_of_surface(p, surface);
     bool on_thumb = surface != nullptr && surface == p->thumb.surface;
     bool on_calendar = surface != nullptr && surface == p->calendar.surface;
-    if (b == nullptr && k < 0 && !on_thumb && !on_calendar) {
+    bool on_wifi = surface != nullptr && surface == p->wifi_panel.surface;
+    if (b == nullptr && k < 0 && !on_thumb && !on_calendar && !on_wifi) {
         return;
     }
     if (p->cursor_shape_device != nullptr) {
@@ -2350,6 +3400,10 @@ static void on_pointer_enter(void *data, [[maybe_unused]] struct wl_pointer *poi
     }
     if (on_calendar) {
         calendar_hover(p, p->pointer_x, p->pointer_y);
+        return;
+    }
+    if (on_wifi) {
+        wifi_panel_hover(p, p->pointer_x, p->pointer_y);
         return;
     }
     if (on_thumb) {
@@ -2373,6 +3427,10 @@ static void on_pointer_leave(void *data, [[maybe_unused]] struct wl_pointer *poi
     }
     if (surface != nullptr && surface == p->calendar.surface) {
         calendar_hover(p, -1, -1);
+        return;
+    }
+    if (surface != nullptr && surface == p->wifi_panel.surface) {
+        wifi_panel_hover(p, -1, -1);
         return;
     }
     if (surface != nullptr && surface == p->thumb.surface) {
@@ -2401,6 +3459,7 @@ static void dismissals_clear(struct palkki *p) {
     p->launcher_menu_dismissed = nullptr;
     p->power_menu_dismissed = false;
     p->calendar_dismissed = false;
+    p->wifi_dismissed = false;
 }
 
 static void on_pointer_motion(void *data, [[maybe_unused]] struct wl_pointer *pointer,
@@ -2416,6 +3475,10 @@ static void on_pointer_motion(void *data, [[maybe_unused]] struct wl_pointer *po
     }
     if (p->pointer_surface != nullptr && p->pointer_surface == p->calendar.surface) {
         calendar_hover(p, p->pointer_x, p->pointer_y);
+        return;
+    }
+    if (p->pointer_surface != nullptr && p->pointer_surface == p->wifi_panel.surface) {
+        wifi_panel_hover(p, p->pointer_x, p->pointer_y);
         return;
     }
     struct tray_item *pressed = p->tray_press.item;
@@ -2523,6 +3586,15 @@ static void on_pointer_button(void *data, [[maybe_unused]] struct wl_pointer *po
         }
         return;
     }
+    if (p->pointer_surface != nullptr && p->pointer_surface == p->wifi_panel.surface) {
+        if (p->pointer_x < 0 || p->pointer_y < 0 || p->pointer_x >= WIFI_W ||
+            p->pointer_y >= p->wifi_panel.height) {
+            p->wifi_panel.closing = true; // as for the calendar: popup_done follows
+        } else if (button == BTN_LEFT) {
+            wifi_panel_click(p, p->pointer_x, p->pointer_y);
+        }
+        return;
+    }
     if (p->pointer_surface != nullptr && p->pointer_surface == p->thumb.surface) {
         if (button == BTN_LEFT && p->thumb.toplevel != nullptr) {
             toplevel_toggle(p, p->thumb.toplevel);
@@ -2549,6 +3621,20 @@ static void on_pointer_button(void *data, [[maybe_unused]] struct wl_pointer *po
     }
     if (ti != nullptr) {
         tray_click(p, b, ti, cell_x, button, serial);
+        return;
+    }
+    bool wifi_dismissed = p->wifi_dismissed;
+    p->wifi_dismissed = false;
+    int32_t wifi_x = wifi_slot_x(p, (int32_t)b->width);
+    if (wifi_width(p) > 0 && p->pointer_x >= wifi_x && p->pointer_x < wifi_x + WIFI_SLOT_W) {
+        // left or right click toggles the panel, unless this click just closed it
+        if ((button == BTN_LEFT || button == BTN_RIGHT) && !wifi_dismissed) {
+            if (p->wifi_panel.open) {
+                wifi_panel_close(p);
+            } else {
+                wifi_panel_open(p, b, serial);
+            }
+        }
         return;
     }
     int32_t x, w;
@@ -2631,6 +3717,14 @@ static void on_pointer_frame(void *data, [[maybe_unused]] struct wl_pointer *poi
             calendar_scroll(p, p->axis_value);
         }
     }
+    // and over the Wi-Fi panel scrolls its list: a notch is a row
+    if (p->pointer_surface != nullptr && p->pointer_surface == p->wifi_panel.surface) {
+        if (p->axis_discrete != 0) {
+            wifi_panel_scroll(p, p->axis_discrete * WIFI_ROW_H);
+        } else if (p->axis_value != 0) {
+            wifi_panel_scroll(p, p->axis_value);
+        }
+    }
     p->axis_value = 0;
     p->axis_discrete = 0;
     if (p->hover_pending) {
@@ -2681,8 +3775,170 @@ static void release_pointer(struct palkki *p) {
     p->pointer_bar = nullptr;
 }
 
+/* ---------- keyboard ---------- */
+/*
+ * Keys reach palkki only while the Wi-Fi panel is open: its popup grab gets keyboard focus
+ * (the bar's layer surface needs no keyboard interactivity for that). Only the panel's
+ * password field and Escape use them. xkbcommon turns them into text
+ * with the user's layout; held keys repeat at the compositor's rate through repeat_fd.
+ */
+
+static void key_repeat_stop(struct palkki *p) {
+    p->repeat_key = 0;
+    if (p->repeat_fd >= 0) {
+        timerfd_settime(p->repeat_fd, 0, &(struct itimerspec){}, nullptr);
+    }
+}
+
+/* Key keycode (xkb's) pressed or repeating: handed to the panel as a keysym and its text. */
+static void key_act(struct palkki *p, uint32_t keycode) {
+    if (p->xkb_state == nullptr || !p->wifi_panel.open) {
+        return;
+    }
+    xkb_keysym_t sym = xkb_state_key_get_one_sym(p->xkb_state, keycode);
+    char utf8[16];
+    xkb_state_key_get_utf8(p->xkb_state, keycode, utf8, sizeof(utf8));
+    bool ctrl =
+        xkb_state_mod_name_is_active(p->xkb_state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0;
+    wifi_panel_key(p, sym, utf8, ctrl);
+    explicit_bzero(utf8, sizeof(utf8)); // a character of the password
+}
+
+static void on_key_repeat(struct palkki *p) {
+    uint64_t expirations = 0;
+    if (read(p->repeat_fd, &expirations, sizeof(expirations)) != sizeof(expirations) ||
+        p->repeat_key == 0) {
+        return;
+    }
+    for (uint64_t i = 0; i < expirations && i < KEY_REPEAT_MAX && p->repeat_key != 0; i++) {
+        key_act(p, p->repeat_key);
+    }
+}
+
+static void on_keyboard_keymap(void *data, [[maybe_unused]] struct wl_keyboard *keyboard,
+                               uint32_t format, int32_t fd, uint32_t size) {
+    struct palkki *p = data;
+    if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 || p->xkb_context == nullptr || size == 0) {
+        close(fd);
+        return;
+    }
+    char *map = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) {
+        return;
+    }
+    // size counts the terminating NUL
+    struct xkb_keymap *keymap = xkb_keymap_new_from_buffer(
+        p->xkb_context, map, size - 1, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    munmap(map, size);
+    struct xkb_state *state = keymap != nullptr ? xkb_state_new(keymap) : nullptr;
+    if (state == nullptr) {
+        xkb_keymap_unref(keymap);
+        return;
+    }
+    xkb_state_unref(p->xkb_state);
+    xkb_keymap_unref(p->xkb_keymap);
+    p->xkb_keymap = keymap;
+    p->xkb_state = state;
+}
+
+static void on_keyboard_enter(void *data, [[maybe_unused]] struct wl_keyboard *keyboard,
+                              [[maybe_unused]] uint32_t serial, struct wl_surface *surface,
+                              [[maybe_unused]] struct wl_array *keys) {
+    struct palkki *p = data;
+    p->keyboard_surface = surface;
+}
+
+static void on_keyboard_leave(void *data, [[maybe_unused]] struct wl_keyboard *keyboard,
+                              [[maybe_unused]] uint32_t serial, struct wl_surface *surface) {
+    struct palkki *p = data;
+    if (p->keyboard_surface == surface) {
+        p->keyboard_surface = nullptr;
+    }
+    key_repeat_stop(p);
+}
+
+static void on_keyboard_key(void *data, [[maybe_unused]] struct wl_keyboard *keyboard,
+                            [[maybe_unused]] uint32_t serial, [[maybe_unused]] uint32_t time,
+                            uint32_t key, uint32_t state) {
+    struct palkki *p = data;
+    uint32_t keycode = key + 8; // evdev to xkb
+    if (state != WL_KEYBOARD_KEY_STATE_PRESSED) {
+        if (keycode == p->repeat_key) {
+            key_repeat_stop(p);
+        }
+        return;
+    }
+    key_act(p, keycode);
+    if (p->xkb_keymap != nullptr && p->repeat_rate > 0 && p->repeat_fd >= 0 &&
+        xkb_keymap_key_repeats(p->xkb_keymap, keycode)) {
+        p->repeat_key = keycode;
+        long interval_ns = 1000000000L / p->repeat_rate;
+        struct itimerspec its = {
+            .it_value = {.tv_sec = p->repeat_delay / 1000,
+                         .tv_nsec = (long)(p->repeat_delay % 1000) * 1000000L},
+            .it_interval = {.tv_sec = interval_ns / 1000000000L,
+                            .tv_nsec = interval_ns % 1000000000L},
+        };
+        if (its.it_value.tv_sec == 0 && its.it_value.tv_nsec == 0) {
+            its.it_value.tv_nsec = 1; // a zero delay would disarm it
+        }
+        timerfd_settime(p->repeat_fd, 0, &its, nullptr);
+    } else {
+        key_repeat_stop(p);
+    }
+}
+
+static void on_keyboard_modifiers(void *data, [[maybe_unused]] struct wl_keyboard *keyboard,
+                                  [[maybe_unused]] uint32_t serial, uint32_t depressed,
+                                  uint32_t latched, uint32_t locked, uint32_t group) {
+    struct palkki *p = data;
+    if (p->xkb_state != nullptr) {
+        xkb_state_update_mask(p->xkb_state, depressed, latched, locked, 0, 0, group);
+    }
+}
+
+static void on_keyboard_repeat_info(void *data, [[maybe_unused]] struct wl_keyboard *keyboard,
+                                    int32_t rate, int32_t delay) {
+    struct palkki *p = data;
+    p->repeat_rate = rate < 0 ? 0 : rate;
+    p->repeat_delay = delay < 0 ? 0 : delay;
+}
+
+static const struct wl_keyboard_listener keyboard_listener = {
+    .keymap = on_keyboard_keymap,
+    .enter = on_keyboard_enter,
+    .leave = on_keyboard_leave,
+    .key = on_keyboard_key,
+    .modifiers = on_keyboard_modifiers,
+    .repeat_info = on_keyboard_repeat_info,
+};
+
+static void release_keyboard(struct palkki *p) {
+    key_repeat_stop(p);
+    if (p->keyboard != nullptr) {
+        wl_keyboard_release(p->keyboard);
+        p->keyboard = nullptr;
+    }
+    xkb_state_unref(p->xkb_state);
+    p->xkb_state = nullptr;
+    xkb_keymap_unref(p->xkb_keymap);
+    p->xkb_keymap = nullptr;
+    p->keyboard_surface = nullptr;
+}
+
 static void on_seat_capabilities(void *data, struct wl_seat *seat, uint32_t caps) {
     struct palkki *p = data;
+    bool has_keyboard = (caps & WL_SEAT_CAPABILITY_KEYBOARD) != 0;
+    if (has_keyboard && p->keyboard == nullptr) {
+        if (p->xkb_context == nullptr) {
+            p->xkb_context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+        }
+        p->keyboard = wl_seat_get_keyboard(seat);
+        wl_keyboard_add_listener(p->keyboard, &keyboard_listener, p);
+    } else if (!has_keyboard && p->keyboard != nullptr) {
+        release_keyboard(p);
+    }
     bool has_pointer = (caps & WL_SEAT_CAPABILITY_POINTER) != 0;
     if (has_pointer && p->pointer == nullptr) {
         p->pointer = wl_seat_get_pointer(seat);
@@ -2917,6 +4173,9 @@ static void bar_destroy(struct bar *b) {
     }
     if (p->calendar.bar == b) {
         calendar_close(p);
+    }
+    if (p->wifi_panel.bar == b) {
+        wifi_panel_close(p);
     }
     if (p->menu_request.bar == b) {
         p->menu_request.bar = nullptr;
@@ -3275,6 +4534,12 @@ static void on_config_changed(struct palkki *p) {
         menu_draw(p, &p->menu.levels[k]);
     }
     calendar_draw(p); // colors, `calendar_transparency`, `corner_radius`, `blur`
+    if (p->cfg.wifi) {
+        wifi_start(p);
+    } else {
+        wifi_stop(p);
+    }
+    wifi_panel_draw(p); // likewise, `wifi_transparency`
     if (p->thumb.surface != nullptr && p->thumb.capture.pixels != nullptr) {
         thumbnail_present(p); // likewise for the thumbnail
     }
@@ -3284,11 +4549,14 @@ static void on_config_changed(struct palkki *p) {
 
 static void cleanup(struct palkki *p) {
     tray_shutdown(p);
+    wifi_stop(p);
     calendar_close(p);
     thumbnail_hide(p);
     struct toplevel *t, *tmp;
     wl_list_for_each_safe(t, tmp, &p->toplevels, link) { toplevel_destroy(t); }
     release_pointer(p);
+    release_keyboard(p);
+    xkb_context_unref(p->xkb_context);
     if (p->seat != nullptr) {
         wl_seat_release(p->seat);
     }
@@ -3328,6 +4596,9 @@ static void cleanup(struct palkki *p) {
     if (p->config_fd >= 0) {
         close(p->config_fd);
     }
+    if (p->repeat_fd >= 0) {
+        close(p->repeat_fd);
+    }
     struct app_icon *a, *atmp;
     wl_list_for_each_safe(a, atmp, &p->app_icons, link) {
         icon_free(&a->icon);
@@ -3345,7 +4616,7 @@ static void cleanup(struct palkki *p) {
 }
 
 int main(void) {
-    struct palkki p = {.running = true, .clock_fd = -1};
+    struct palkki p = {.running = true, .clock_fd = -1, .repeat_fd = -1};
     config_init(&p);
     wl_list_init(&p.outputs);
     wl_list_init(&p.bars);
@@ -3410,6 +4681,8 @@ int main(void) {
     }
 
     p.tray_ok = tray_init(&p.tray, TRAY_ICON_SIZE, &tray_listener, &p);
+    wifi_start(&p);
+    p.repeat_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
 
     // the outputs' names and done events: each monitor the config picks gets its bar
     if (wl_display_roundtrip(p.display) == -1) {
@@ -3424,16 +4697,21 @@ int main(void) {
 
     // Own poll loop: wl_display_dispatch() retries poll() on EINTR, so signals would not wake it.
     int ret = PALKKI_OK;
-    struct pollfd fds[4] = {
+    struct pollfd fds[6] = {
         {.fd = wl_display_get_fd(p.display), .events = POLLIN},
         {.fd = p.clock_fd, .events = POLLIN}, // a negative fd is ignored by poll()
         {.fd = -1},                           // D-Bus (tray)
         {.fd = p.config_fd, .events = POLLIN},
+        {.fd = -1}, // D-Bus (Wi-Fi), the system bus
+        {.fd = p.repeat_fd, .events = POLLIN},
     };
     struct pollfd *pfd = &fds[0];
     while (p.running && !quit_requested) {
         if (p.tray_ok && !tray_dispatch(&p.tray)) {
             tray_shutdown(&p);
+        }
+        if (p.wifi_ok && !wifi_dispatch(&p.wifi)) {
+            wifi_stop(&p);
         }
         while (wl_display_prepare_read(p.display) != 0) {
             wl_display_dispatch_pending(p.display);
@@ -3447,7 +4725,16 @@ int main(void) {
             fds[2].events = tray_events(&p.tray);
             timeout = tray_timeout_ms(&p.tray);
         }
-        if (poll(fds, 4, timeout) == -1) {
+        fds[4].fd = -1;
+        if (p.wifi_ok) {
+            fds[4].fd = wifi_fd(&p.wifi);
+            fds[4].events = wifi_events(&p.wifi);
+            int t = wifi_timeout_ms(&p.wifi);
+            if (t >= 0 && (timeout < 0 || t < timeout)) {
+                timeout = t;
+            }
+        }
+        if (poll(fds, 6, timeout) == -1) {
             wl_display_cancel_read(p.display);
             if (errno == EINTR) {
                 continue;
@@ -3477,6 +4764,9 @@ int main(void) {
         }
         if (fds[3].revents & POLLIN) {
             on_config_changed(&p);
+        }
+        if (fds[5].revents & POLLIN) {
+            on_key_repeat(&p);
         }
     }
     if (p.failed) {

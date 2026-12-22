@@ -16,7 +16,9 @@ fs = import('fs')
 wayland_client = dependency('wayland-client')
 freetype = dependency('freetype2')
 fontconfig = dependency('fontconfig')
-sdbus = dependency('libsystemd') # tray: sd-bus
+sdbus = dependency('libsystemd') # tray, Wi-Fi: sd-bus
+xkbcommon = dependency('xkbcommon') # the Wi-Fi password field
+libm = meson.get_compiler('c').find_library('m') # the Wi-Fi symbol's distances
 gdk_pixbuf = dependency('gdk-pixbuf-2.0', required: false) # tray: themed icons (PNG, SVG)
 
 # ---------- protocols ----------
@@ -68,8 +70,9 @@ palkki = executable(
   'src/portal.c',
   'src/calendar.c',
   'src/util.c',
+  'src/wifi.c',
   protocol_srcs,
-  dependencies: [wayland_client, freetype, fontconfig, sdbus, gdk_pixbuf],
+  dependencies: [wayland_client, freetype, fontconfig, sdbus, xkbcommon, libm, gdk_pixbuf],
   c_args: gdk_pixbuf.found() ? ['-DHAVE_GDK_PIXBUF'] : [],
   install: true,
 )

@@ -1,6 +1,7 @@
 #include "render.h"
 
 #include <fontconfig/fontconfig.h>
+#include <math.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -587,4 +588,163 @@ int32_t corner_inset(int32_t y, int32_t r) {
         x++;
     }
     return x;
+}
+
+void fill_rounded_rect(struct canvas *c, int32_t x, int32_t y, int32_t w, int32_t h, int32_t r,
+                       uint32_t color) {
+    r = r > w / 2 ? w / 2 : r;
+    r = r > h / 2 ? h / 2 : r;
+    r = r < 0 ? 0 : r;
+    color = premultiply(color);
+    for (int32_t row = 0; row < h; row++) {
+        int32_t py = y + row;
+        if (py < 0 || py >= c->height) {
+            continue;
+        }
+        // distance into the corner square from the nearer edge, or -1 between the corners
+        int32_t cy = row < r ? row : row >= h - r ? h - 1 - row : -1;
+        uint32_t *line = c->pixels + (size_t)py * (size_t)c->width;
+        for (int32_t col = 0; col < w; col++) {
+            int32_t px = x + col;
+            if (px < 0 || px >= c->width) {
+                continue;
+            }
+            int32_t cx = col < r ? col : col >= w - r ? w - 1 - col : -1;
+            uint32_t k = cx >= 0 && cy >= 0 ? corner_coverage(cx, cy, r) : 255;
+            line[px] = k >= 255 ? color : blend(line[px], color, k);
+        }
+    }
+}
+
+/* Signed distance from p (relative to the apex, y up) to a pie slice of radius r opening upward,
+ * sin_a and cos_a being its half angle's: negative inside. (Inigo Quilez's sdPie.) */
+static float sd_pie(float px, float py, float sin_a, float cos_a, float r) {
+    px = px < 0 ? -px : px;
+    float l = sqrtf(px * px + py * py) - r;
+    float t = px * sin_a + py * cos_a;
+    t = t < 0 ? 0 : t > r ? r : t;
+    float mx = px - sin_a * t, my = py - cos_a * t;
+    float m = sqrtf(mx * mx + my * my);
+    return fmaxf(l, cos_a * px - sin_a * py > 0 ? m : -m);
+}
+
+/* Distance from p to the segment a-b. */
+static float sd_segment(float px, float py, float ax, float ay, float bx, float by) {
+    float vx = bx - ax, vy = by - ay;
+    float t = ((px - ax) * vx + (py - ay) * vy) / (vx * vx + vy * vy);
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    float ex = ax + t * vx - px, ey = ay + t * vy - py;
+    return sqrtf(ex * ex + ey * ey);
+}
+
+/* Mixes color into *px by coverage d (a signed distance in pixels: half a pixel of antialiasing
+ * on each side of the edge) times the color's own alpha. */
+static void cover(uint32_t *px, float d, uint32_t color) {
+    float k = 0.5f - d;
+    if (k <= 0) {
+        return;
+    }
+    uint32_t alpha = (uint32_t)((k > 1 ? 1 : k) * (float)(color >> 24));
+    *px = blend(*px, premultiply(color | 0xff000000), alpha);
+}
+
+void draw_wifi_signal(struct canvas *c, int32_t x, int32_t y, int32_t size, int level, bool slash,
+                      uint32_t lit, uint32_t unlit) {
+    static const float lit_part[5] = {0, 0.42f, 0.62f, 0.82f, 1.05f}; // of the radius, by level
+    float s = (float)size;
+    // about 7/8 of the box wide, like the padding themed tray icons have around their glyph
+    float r = 0.62f * s;
+    float round = 0.09f * s;
+    float sin_a = 0.70710678f, cos_a = 0.70710678f; // 45 degrees each side
+    // centered on its outline, then raised a little: the bright part sits at the point and the
+    // dim top barely shows on a dark bar, so a truly centered wedge looks low
+    float ax = (float)x + s / 2, ay = (float)y + (s + r) / 2 - 0.05f * s;
+    float lit_r = lit_part[level < 0 ? 0 : level > 4 ? 4 : level] * r;
+    // the slash, corner to corner of the wedge's box, with a gap cut around it
+    float s0x = ax - 0.46f * r, s0y = ay - 0.92f * r, s1x = ax + 0.46f * r, s1y = ay - 0.02f * r;
+    float slash_w = 0.045f * s, gap = 0.06f * s;
+    for (int32_t row = y; row < y + size; row++) {
+        if (row < 0 || row >= c->height) {
+            continue;
+        }
+        uint32_t *line = c->pixels + (size_t)row * (size_t)c->width;
+        for (int32_t col = x; col < x + size; col++) {
+            if (col < 0 || col >= c->width) {
+                continue;
+            }
+            float px = (float)col + 0.5f - ax, py = ay - ((float)row + 0.5f);
+            float wedge = sd_pie(px, py, sin_a, cos_a, r - round) - round;
+            float bar = slash ? sd_segment((float)col + 0.5f, (float)row + 0.5f, s0x, s0y, s1x,
+                                           s1y) -
+                                    slash_w
+                              : 1e9f;
+            if (slash) {
+                wedge = fmaxf(wedge, -(bar - gap));
+            }
+            cover(&line[col], wedge, unlit);
+            if (lit_r > 0) {
+                cover(&line[col], fmaxf(wedge, sqrtf(px * px + py * py) - lit_r), lit);
+            }
+            if (slash) {
+                cover(&line[col], bar, lit);
+            }
+        }
+    }
+}
+
+void draw_refresh(struct canvas *c, int32_t x, int32_t y, int32_t size, float turn,
+                  uint32_t color) {
+    const float pi = 3.14159265f;
+    // turned clockwise by `turn`: each pixel is looked up turned back the other way
+    float rot_s = sinf(turn * 2 * pi), rot_c = cosf(turn * 2 * pi);
+    float s = (float)size;
+    float cx = (float)x + s / 2, cy = (float)y + s / 2;
+    float r = 0.3f * s, half = 0.055f * s; // the ring's radius, half its thickness
+    // the gap on the right, from -10 to 75 degrees; the arrow sits at its upper end and points
+    // clockwise, the way the ring runs into it
+    float g0 = -10 * pi / 180, g1 = 75 * pi / 180;
+    float e0x = r * cosf(g0), e0y = r * sinf(g0), e1x = r * cosf(g1), e1y = r * sinf(g1);
+    float tx = sinf(g1), ty = -cosf(g1); // clockwise tangent at the arrow
+    float nx = cosf(g1), ny = sinf(g1);  // outward
+    float head_w = 0.17f * s, head_l = 0.24f * s; // r + head_w stays inside the box
+    float vx[3] = {e1x + tx * head_l, e1x + nx * head_w - tx * 0.04f * s,
+                   e1x - nx * head_w - tx * 0.04f * s};
+    float vy[3] = {e1y + ty * head_l, e1y + ny * head_w - ty * 0.04f * s,
+                   e1y - ny * head_w - ty * 0.04f * s};
+    for (int32_t row = y; row < y + size; row++) {
+        if (row < 0 || row >= c->height) {
+            continue;
+        }
+        uint32_t *line = c->pixels + (size_t)row * (size_t)c->width;
+        for (int32_t col = x; col < x + size; col++) {
+            if (col < 0 || col >= c->width) {
+                continue;
+            }
+            float ux = (float)col + 0.5f - cx, uy = cy - ((float)row + 0.5f); // y up
+            float px = ux * rot_c - uy * rot_s, py = ux * rot_s + uy * rot_c;
+            float a = atan2f(py, px);
+            float ring;
+            if (a > g0 && a < g1) {
+                // in the gap: the round caps of the ring's two ends
+                float d0 = sqrtf((px - e0x) * (px - e0x) + (py - e0y) * (py - e0y));
+                float d1 = sqrtf((px - e1x) * (px - e1x) + (py - e1y) * (py - e1y));
+                ring = fminf(d0, d1) - half;
+            } else {
+                ring = fabsf(sqrtf(px * px + py * py) - r) - half;
+            }
+            // the arrowhead: inside all three edges (outward edge distances, maximum)
+            float head = -1e9f;
+            for (int i = 0; i < 3; i++) {
+                int j = (i + 1) % 3, k = (i + 2) % 3;
+                float ex = vx[j] - vx[i], ey = vy[j] - vy[i];
+                float len = sqrtf(ex * ex + ey * ey);
+                float ox = ey / len, oy = -ex / len; // a normal of the edge
+                if ((vx[k] - vx[i]) * ox + (vy[k] - vy[i]) * oy > 0) {
+                    ox = -ox, oy = -oy; // pointing away from the third corner: outward
+                }
+                head = fmaxf(head, (px - vx[i]) * ox + (py - vy[i]) * oy);
+            }
+            cover(&line[col], fminf(ring, head), color);
+        }
+    }
 }
