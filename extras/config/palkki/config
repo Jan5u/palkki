@@ -46,6 +46,9 @@ wifi = on
 # the speaker icon left of it and its panel (PipeWire): on or off
 audio = on
 
+# a popup showing the volume when the media keys change it: on or off
+volume_osd = on
+
 # the clock's calendar, the Wi-Fi and audio panels, menus and the window thumbnail: translucent and
 # blurred like the bar (on), or opaque (off)
 calendar_transparency = on

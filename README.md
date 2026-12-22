@@ -12,7 +12,7 @@ to windows that don't draw their own and adds minimize, maximize and window snap
 - **Wi-Fi** icon and panel (NetworkManager): pick, join and forget networks, and type Wi-Fi
   passwords in the panel; palkki is NetworkManager's secret agent, so no nm-applet is needed.
 - **Volume** icon and panel (PipeWire): the output and input devices, their volumes, and each
-  app's.
+  app's; a popup shows the volume when the media keys change it.
 - **Clock** with a month calendar.
 - **Bar menu** with "Change wallpaper…" and Power (sleep, restart, shut down).
 - **One process, a bar on every monitor** (or the ones you pick).
@@ -127,7 +127,7 @@ Hyprland config, and an unset one falls back to it.
 | `menu_transparency` | `on`: the tray, window, power and title bar menus follow `background`'s alpha; `off`: opaque | `on` |
 | `calendar_transparency` | the same for the calendar | `on` |
 | `wifi_transparency` | the same for the Wi-Fi panel | `on` |
-| `audio_transparency` | the same for the audio panel | `on` |
+| `audio_transparency` | the same for the audio panel and the volume popup | `on` |
 | `thumbnail_transparency` | the same for the thumbnail's title and frame (the window image stays as it is) | `on` |
 | `menu_opacity` | how opaque translucent menus are, in percent | `background`'s alpha |
 | `corner_radius` | rounds menus, the calendar, the Wi-Fi and audio panels and the thumbnail, in px | `0` |
@@ -148,6 +148,7 @@ layers.
 | `thumbnails` | the live preview shown when hovering a window button, `on` or `off` | `on` |
 | `wifi` | the Wi-Fi icon and panel, and palkki as NetworkManager's secret agent, `on` or `off` | `on` |
 | `audio` | the speaker icon and its panel, `on` or `off` | `on` |
+| `volume_osd` | the popup showing the volume when it changes, `on` or `off` (needs `audio`) | `on` |
 | `wallpaper_command` | the shell command "Change wallpaper…" runs, see below; `none` removes the row | swaybg |
 | `matugen` | `on` or `off`, see [Matugen](#matugen) | `off` |
 | `include` | reads another file's settings in place of this line | |
@@ -289,7 +290,12 @@ Left click it for the audio panel:
 
 Drag a slider, click anywhere on it, or scroll over it; the symbol beside it mutes. The panel keeps
 its size while open and scrolls (away from the sliders) when there is more than fits. Escape or a
-click outside closes it. `audio = off` removes the icon and the panel.
+click outside closes it.
+
+When the volume changes with the panel closed (media keys bound to `wpctl`, another app, scrolling
+on the icon), a popup shows it for a moment above the bar of the focused monitor, fullscreen
+windows included. Muting the microphone shows it too. `volume_osd = off` turns the popup off, and
+`audio = off` removes all of this.
 
 ### Clock and calendar
 

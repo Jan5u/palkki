@@ -115,6 +115,11 @@ constexpr int32_t AUDIO_SEP_H = 13;     // between sections
 constexpr int32_t AUDIO_MUTE_SIZE = 28; // also the column of app icons and device marks
 constexpr int32_t AUDIO_TRACK_X = AUDIO_PAD + AUDIO_MUTE_SIZE + 14;
 constexpr int32_t AUDIO_TRACK_W = AUDIO_W - AUDIO_PAD - 16 - AUDIO_TRACK_X;
+constexpr int32_t OSD_W = 240; // the volume popup
+constexpr int32_t OSD_H = 44;
+constexpr int32_t OSD_MARGIN = 24;    // above the bar
+constexpr int32_t OSD_PERCENT_W = 42; // room for "100%"
+constexpr long OSD_SHOW_MS = 1500;    // after the last change
 constexpr int KEY_REPEAT_MAX = 8; // repeats acted on per timer wakeup, if palkki fell behind
 
 constexpr int32_t THUMB_MAX_W = 320; // captured window is scaled down to fit this box
@@ -363,6 +368,18 @@ struct audio_panel {
     int drag_percent;
 };
 
+/* The volume popup, shown for a moment when the volume changes: its own layer surface. */
+struct osd {
+    struct wl_surface *surface; // nullptr while hidden
+    struct zwlr_layer_surface_v1 *layer_surface;
+    bool configured;
+    enum audio_kind kind; // the default output or input
+    struct palkki_buffer buffers[BUFFER_COUNT];
+    struct surface_blur blur;
+    struct wl_callback *frame; // a drawn frame not shown yet
+    bool dirty;                // changed since: drawn again after it
+};
+
 /* The open menu: a tray item's dbusmenu, or the menu of a window's or pinned app's button. */
 struct menu {
     struct tray_item *item;     // a tray item's menu, or nullptr
@@ -463,6 +480,8 @@ struct palkki {
     struct audio_panel audio_panel;
     bool audio_dismissed;                    // likewise, the audio panel
     double audio_scroll;                     // touchpad motion not yet turned into volume
+    struct osd osd;
+    int osd_fd;                              // timerfd: hides the osd
     struct pins pins;                        // apps pinned to the bar, leftmost first
     struct portal_chooser wallpaper_chooser; // "Change wallpaper…"'s file dialog, while open
     struct {
@@ -1676,6 +1695,7 @@ static const struct xdg_popup_listener menu_popup_listener;
 static void calendar_close(struct palkki *p);
 static void wifi_panel_close(struct palkki *p);
 static void audio_panel_close(struct palkki *p);
+static void osd_hide(struct palkki *p);
 static void menu_close(struct palkki *p);
 
 /*
@@ -3719,6 +3739,7 @@ static void audio_panel_open(struct palkki *p, struct bar *b, uint32_t serial) {
     }
     calendar_close(p);
     thumbnail_hide(p);
+    osd_hide(p);
     struct audio_panel *ap = &p->audio_panel;
     *ap = (struct audio_panel){.open = true, .bar = b};
     int32_t height = audio_panel_layout(p) + 2 * AUDIO_PAD;
@@ -3813,6 +3834,145 @@ static void audio_panel_scroll(struct palkki *p) {
     }
 }
 
+/* ---------- volume popup ---------- */
+/*
+ * Shown when the default output's volume or mute changes (media keys, another app, scrolling on
+ * the icon) and when the microphone is muted or unmuted, unless the panel is open and shows it
+ * already. On the overlay layer, so it is seen over fullscreen windows too, and with an empty
+ * input region: clicks go to what is under it.
+ */
+
+static void osd_hide(struct palkki *p) {
+    struct osd *osd = &p->osd;
+    if (osd->surface == nullptr) {
+        return;
+    }
+    surface_blur_destroy(&osd->blur);
+    if (osd->frame != nullptr) {
+        wl_callback_destroy(osd->frame);
+    }
+    zwlr_layer_surface_v1_destroy(osd->layer_surface);
+    wl_surface_destroy(osd->surface);
+    for (int i = 0; i < BUFFER_COUNT; i++) {
+        buffer_destroy(&osd->buffers[i]);
+    }
+    *osd = (struct osd){};
+}
+
+static const struct wl_callback_listener osd_frame_listener;
+
+/* Draws the popup, now or once the frame in flight is shown (as audio_panel_draw). */
+static void osd_draw(struct palkki *p) {
+    struct osd *osd = &p->osd;
+    osd->dirty = true;
+    if (!osd->configured || osd->frame != nullptr) {
+        return;
+    }
+    const struct audio_node *n = audio_default(&p->audio, osd->kind);
+    if (n == nullptr) {
+        osd_hide(p);
+        return;
+    }
+    struct palkki_buffer *buf = acquire_free_buffer(osd->buffers, p->shm, OSD_W, OSD_H, nullptr);
+    if (buf == nullptr) {
+        return;
+    }
+    struct canvas c = {.pixels = buf->pixels, .width = OSD_W, .height = OSD_H};
+    bool translucent;
+    fill_rect(&c, 0, 0, c.width, c.height, audio_panel_bg(p, &translucent));
+    int percent = audio_percent(n);
+    int32_t x = 14, icon = 22, mid = OSD_H / 2;
+    if (osd->kind == AUDIO_INPUT) {
+        draw_mic(&c, x, mid - icon / 2, icon, n->mute, p->cfg.text);
+    } else {
+        draw_speaker(&c, x, mid - icon / 2, icon, audio_level(percent), n->mute, p->cfg.text,
+                     wifi_unlit(p));
+    }
+    x += icon + 12;
+    int32_t w = OSD_W - x - OSD_PERCENT_W - 14;
+    fill_rounded_rect(&c, x, mid - 3, w, 6, 3,
+                      mix_color(p->cfg.button | 0xff000000, p->cfg.text, 25));
+    fill_rounded_rect(&c, x, mid - 3, w * (percent > 100 ? 100 : percent) / 100, 6, 3,
+                      n->mute ? p->cfg.text_dim : p->cfg.accent);
+    char text[16];
+    snprintf(text, sizeof(text), "%d%%", percent);
+    int32_t tw = text_width(&p->font, text);
+    draw_text(&c, &p->font, OSD_W - 14 - tw, 0, OSD_H, tw + 1, text,
+              n->mute ? p->cfg.text_dim : p->cfg.text);
+    round_corners(&c, p->cfg.corner_radius);
+    surface_blur_update(p, &osd->blur, osd->surface, translucent, OSD_W, OSD_H);
+    osd->frame = wl_surface_frame(osd->surface);
+    wl_callback_add_listener(osd->frame, &osd_frame_listener, p);
+    surface_present(osd->surface, buf);
+    osd->dirty = false;
+}
+
+static void on_osd_frame(void *data, struct wl_callback *callback, [[maybe_unused]] uint32_t time) {
+    struct palkki *p = data;
+    wl_callback_destroy(callback);
+    p->osd.frame = nullptr;
+    if (p->osd.dirty) {
+        osd_draw(p);
+    }
+}
+
+static const struct wl_callback_listener osd_frame_listener = {.done = on_osd_frame};
+
+static void on_osd_layer_configure(void *data, struct zwlr_layer_surface_v1 *layer_surface,
+                                   uint32_t serial, [[maybe_unused]] uint32_t width,
+                                   [[maybe_unused]] uint32_t height) {
+    struct palkki *p = data;
+    zwlr_layer_surface_v1_ack_configure(layer_surface, serial);
+    p->osd.configured = true;
+    osd_draw(p);
+}
+
+static void on_osd_layer_closed(void *data,
+                                [[maybe_unused]] struct zwlr_layer_surface_v1 *layer_surface) {
+    osd_hide(data); // its monitor went away
+}
+
+static const struct zwlr_layer_surface_v1_listener osd_layer_listener = {
+    .configure = on_osd_layer_configure,
+    .closed = on_osd_layer_closed,
+};
+
+static void on_audio_level(void *data, enum audio_kind kind) {
+    struct palkki *p = data;
+    // without a bar anywhere (`monitors` matches none) palkki shows nothing at all
+    if (!p->cfg.volume_osd || p->audio_panel.open || p->osd_fd < 0 || wl_list_empty(&p->bars)) {
+        return;
+    }
+    struct osd *osd = &p->osd;
+    osd->kind = kind;
+    if (osd->surface == nullptr) {
+        osd->surface = wl_compositor_create_surface(p->compositor);
+        struct wl_region *none = wl_compositor_create_region(p->compositor);
+        wl_surface_set_input_region(osd->surface, none);
+        wl_region_destroy(none);
+        // no output given: the compositor puts it on the focused monitor
+        osd->layer_surface = zwlr_layer_shell_v1_get_layer_surface(
+            p->layer_shell, osd->surface, nullptr, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "palkki-osd");
+        zwlr_layer_surface_v1_add_listener(osd->layer_surface, &osd_layer_listener, p);
+        zwlr_layer_surface_v1_set_anchor(osd->layer_surface, ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM);
+        zwlr_layer_surface_v1_set_size(osd->layer_surface, OSD_W, OSD_H);
+        zwlr_layer_surface_v1_set_margin(osd->layer_surface, 0, 0, OSD_MARGIN, 0);
+        wl_surface_commit(osd->surface); // no buffer yet: attached on configure
+    } else {
+        osd_draw(p);
+    }
+    struct itimerspec its = {
+        .it_value = {.tv_sec = OSD_SHOW_MS / 1000, .tv_nsec = OSD_SHOW_MS % 1000 * 1000000L}};
+    timerfd_settime(p->osd_fd, 0, &its, nullptr);
+}
+
+static void on_osd_timer(struct palkki *p) {
+    uint64_t expirations;
+    if (read(p->osd_fd, &expirations, sizeof(expirations)) == sizeof(expirations)) {
+        osd_hide(p); // a change just now rearmed it, and then the read fails
+    }
+}
+
 static void on_audio_changed(void *data) {
     struct palkki *p = data;
     schedule_redraw(p);
@@ -3831,8 +3991,6 @@ static void on_audio_changed(void *data) {
     }
 }
 
-static void on_audio_level([[maybe_unused]] void *data, [[maybe_unused]] enum audio_kind kind) {}
-
 static const struct audio_listener audio_listener = {
     .changed = on_audio_changed,
     .level = on_audio_level,
@@ -3849,6 +4007,7 @@ static void audio_stop(struct palkki *p) {
         return;
     }
     audio_panel_close(p);
+    osd_hide(p);
     p->audio_dismissed = false;
     audio_finish(&p->audio);
     p->audio_ok = false;
@@ -5205,6 +5364,9 @@ static void on_config_changed(struct palkki *p) {
         audio_stop(p);
     }
     audio_panel_draw(p); // `audio_transparency`
+    if (!p->cfg.volume_osd) {
+        osd_hide(p);
+    }
     if (p->thumb.surface != nullptr && p->thumb.capture.pixels != nullptr) {
         thumbnail_present(p); // likewise for the thumbnail
     }
@@ -5265,6 +5427,9 @@ static void cleanup(struct palkki *p) {
     if (p->repeat_fd >= 0) {
         close(p->repeat_fd);
     }
+    if (p->osd_fd >= 0) {
+        close(p->osd_fd);
+    }
     struct app_icon *a, *atmp;
     wl_list_for_each_safe(a, atmp, &p->app_icons, link) {
         icon_free(&a->icon);
@@ -5282,7 +5447,7 @@ static void cleanup(struct palkki *p) {
 }
 
 int main(void) {
-    struct palkki p = {.running = true, .clock_fd = -1, .repeat_fd = -1};
+    struct palkki p = {.running = true, .clock_fd = -1, .repeat_fd = -1, .osd_fd = -1};
     config_init(&p);
     wl_list_init(&p.outputs);
     wl_list_init(&p.bars);
@@ -5350,6 +5515,7 @@ int main(void) {
     wifi_start(&p);
     audio_start(&p);
     p.repeat_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+    p.osd_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
 
     // the outputs' names and done events: each monitor the config picks gets its bar
     if (wl_display_roundtrip(p.display) == -1) {
@@ -5364,7 +5530,7 @@ int main(void) {
 
     // Own poll loop: wl_display_dispatch() retries poll() on EINTR, so signals would not wake it.
     int ret = PALKKI_OK;
-    struct pollfd fds[7] = {
+    struct pollfd fds[8] = {
         {.fd = wl_display_get_fd(p.display), .events = POLLIN},
         {.fd = p.clock_fd, .events = POLLIN}, // a negative fd is ignored by poll()
         {.fd = -1},                           // D-Bus (tray)
@@ -5372,6 +5538,7 @@ int main(void) {
         {.fd = -1}, // D-Bus (Wi-Fi), the system bus
         {.fd = p.repeat_fd, .events = POLLIN},
         {.fd = -1, .events = POLLIN}, // PipeWire
+        {.fd = p.osd_fd, .events = POLLIN},
     };
     struct pollfd *pfd = &fds[0];
     while (p.running && !quit_requested) {
@@ -5406,7 +5573,7 @@ int main(void) {
             }
         }
         fds[6].fd = p.audio_ok ? audio_fd(&p.audio) : -1;
-        if (poll(fds, 7, timeout) == -1) {
+        if (poll(fds, 8, timeout) == -1) {
             wl_display_cancel_read(p.display);
             if (errno == EINTR) {
                 continue;
@@ -5439,6 +5606,9 @@ int main(void) {
         }
         if (fds[5].revents & POLLIN) {
             on_key_repeat(&p);
+        }
+        if (fds[7].revents & POLLIN) {
+            on_osd_timer(&p);
         }
     }
     if (p.failed) {
