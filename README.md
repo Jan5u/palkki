@@ -11,7 +11,8 @@ to windows that don't draw their own and adds minimize, maximize and window snap
 - **System tray** (StatusNotifierItem + dbusmenu).
 - **Wi-Fi** icon and panel (NetworkManager): pick, join and forget networks, and type Wi-Fi
   passwords in the panel; palkki is NetworkManager's secret agent, so no nm-applet is needed.
-- **Volume** (PipeWire): a speaker icon to scroll on and mute.
+- **Volume** icon and panel (PipeWire): the output and input devices, their volumes, and each
+  app's.
 - **Clock** with a month calendar.
 - **Bar menu** with "Change wallpaper…" and Power (sleep, restart, shut down).
 - **One process, a bar on every monitor** (or the ones you pick).
@@ -83,8 +84,8 @@ end)
 
 -- no fade-in/out animation for the bar and its thumbnail surface
 hl.layer_rule({ match = { namespace = "^palkki.*" }, no_anim = true })
--- blur behind translucent menus, the calendar and the Wi-Fi panel (popups of the bar's layer
--- surface)
+-- blur behind translucent menus, the calendar and the Wi-Fi and audio panels (popups of the
+-- bar's layer surface)
 hl.layer_rule({ match = { namespace = "^palkki$" }, blur_popups = true })
 ```
 
@@ -126,14 +127,15 @@ Hyprland config, and an unset one falls back to it.
 | `menu_transparency` | `on`: the tray, window, power and title bar menus follow `background`'s alpha; `off`: opaque | `on` |
 | `calendar_transparency` | the same for the calendar | `on` |
 | `wifi_transparency` | the same for the Wi-Fi panel | `on` |
+| `audio_transparency` | the same for the audio panel | `on` |
 | `thumbnail_transparency` | the same for the thumbnail's title and frame (the window image stays as it is) | `on` |
 | `menu_opacity` | how opaque translucent menus are, in percent | `background`'s alpha |
-| `corner_radius` | rounds menus, the calendar, the Wi-Fi panel and the thumbnail, in px | `0` |
+| `corner_radius` | rounds menus, the calendar, the Wi-Fi and audio panels and the thumbnail, in px | `0` |
 
 A menu often has a window behind it, where the bar has only the wallpaper, so a menu may need
 more opacity than the bar to look the same. Set `corner_radius` to Hyprland's
 `decoration.rounding` to match your windows. A compositor without the blur protocol shows the
-bar unblurred. Menus, the calendar and the Wi-Fi panel also need the `blur_popups` layer rule from
+bar unblurred. Menus, the calendar and the panels also need the `blur_popups` layer rule from
 [Running](#running) to be blurred: `decoration.blur.popups` covers windows' popups, not those of
 layers.
 
@@ -145,7 +147,7 @@ layers.
 | `windows` | `all`: every bar lists every window; `monitor`: only the windows on that bar's monitor | `all` |
 | `thumbnails` | the live preview shown when hovering a window button, `on` or `off` | `on` |
 | `wifi` | the Wi-Fi icon and panel, and palkki as NetworkManager's secret agent, `on` or `off` | `on` |
-| `audio` | the speaker icon, `on` or `off` | `on` |
+| `audio` | the speaker icon and its panel, `on` or `off` | `on` |
 | `wallpaper_command` | the shell command "Change wallpaper…" runs, see below; `none` removes the row | swaybg |
 | `matugen` | `on` or `off`, see [Matugen](#matugen) | `off` |
 | `include` | reads another file's settings in place of this line | |
@@ -276,7 +278,18 @@ the default output's volume, with a cross when it is muted. Scroll on it to chan
 a notch, and right click it to mute or unmute; turning the volume up unmutes too. palkki stops at
 100%: a volume something else set higher is left alone until you turn it down. A sound card's
 volume is set on the card itself, and WirePlumber remembers it for each port (headphones,
-speakers). `audio = off` removes the icon.
+speakers).
+
+Left click it for the audio panel:
+
+- **Output**: the volume, and the devices to choose from when there is more than one. Click one to
+  make it the default; what is playing moves over to it.
+- **Microphone**: the same for the input.
+- Below them, every app playing sound with a volume of its own.
+
+Drag a slider, click anywhere on it, or scroll over it; the symbol beside it mutes. The panel keeps
+its size while open and scrolls (away from the sliders) when there is more than fits. Escape or a
+click outside closes it. `audio = off` removes the icon and the panel.
 
 ### Clock and calendar
 

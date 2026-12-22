@@ -105,6 +105,16 @@ constexpr int32_t AUDIO_SLOT_W = TRAY_SLOT_W; // the speaker's cell, left of the
 constexpr int AUDIO_STEP = 5;                 // percent points per wheel notch
 constexpr double AUDIO_SCROLL_STEP = 3; // touchpad: wl_pointer.axis units per percent point (15
                                         // are a wheel notch's worth)
+constexpr int32_t AUDIO_W = 340;        // the panel
+constexpr int32_t AUDIO_PAD = 8;
+constexpr int32_t AUDIO_MAX_H = 480;    // its contents scroll past this
+constexpr int32_t AUDIO_HEADER_H = 28;  // a section's or an app's name
+constexpr int32_t AUDIO_SLIDER_H = 32;  // the mute button and the track
+constexpr int32_t AUDIO_DEVICE_H = 28;  // a device to pick
+constexpr int32_t AUDIO_SEP_H = 13;     // between sections
+constexpr int32_t AUDIO_MUTE_SIZE = 28; // also the column of app icons and device marks
+constexpr int32_t AUDIO_TRACK_X = AUDIO_PAD + AUDIO_MUTE_SIZE + 14;
+constexpr int32_t AUDIO_TRACK_W = AUDIO_W - AUDIO_PAD - 16 - AUDIO_TRACK_X;
 constexpr int KEY_REPEAT_MAX = 8; // repeats acted on per timer wakeup, if palkki fell behind
 
 constexpr int32_t THUMB_MAX_W = 320; // captured window is scaled down to fit this box
@@ -318,6 +328,41 @@ struct wifi_panel {
     bool password_selected; // Ctrl+A: the next character replaces it all, Backspace clears it
 };
 
+enum audio_target {
+    AT_NONE,
+    AT_MUTE,
+    AT_SLIDER,
+    AT_DEVICE, // makes it the default
+};
+
+/* What is under the pointer in the audio panel. The device or app goes by its PipeWire id, not
+ * its row: others come and go while the panel is open. */
+struct audio_hit {
+    enum audio_target target;
+    uint32_t id;
+};
+
+struct audio_panel {
+    bool open;
+    struct bar *bar;
+    struct wl_surface *surface;
+    struct xdg_surface *xdg_surface;
+    struct xdg_popup *popup;
+    bool configured;
+    int32_t height; // fixed while it is open: rows must not move under the pointer
+    struct palkki_buffer buffers[BUFFER_COUNT];
+    struct surface_blur blur;
+    struct wl_callback *frame; // a drawn frame not shown yet
+    bool dirty;                // changed since: drawn again after it
+    bool closing;              // a press outside it, which the grab sent here; popup_done follows
+    struct audio_hit hover;
+    int32_t scroll; // px the contents are scrolled down
+    // The slider held down, 0 for none. Its knob follows the pointer: PipeWire's reports lag
+    // behind, and would pull it back.
+    uint32_t drag_id;
+    int drag_percent;
+};
+
 /* The open menu: a tray item's dbusmenu, or the menu of a window's or pinned app's button. */
 struct menu {
     struct tray_item *item;     // a tray item's menu, or nullptr
@@ -415,6 +460,8 @@ struct palkki {
     struct audio audio;                      // PipeWire
     bool audio_ok;                           // audio is initialized (`audio = on`)
     bool audio_shown;                        // the icon was there when last looked at
+    struct audio_panel audio_panel;
+    bool audio_dismissed;                    // likewise, the audio panel
     double audio_scroll;                     // touchpad motion not yet turned into volume
     struct pins pins;                        // apps pinned to the bar, leftmost first
     struct portal_chooser wallpaper_chooser; // "Change wallpaper…"'s file dialog, while open
@@ -979,7 +1026,7 @@ static void draw_tray(struct palkki *p, struct canvas *c) {
 }
 
 static void draw_wifi(struct palkki *p, struct bar *b, struct canvas *c);
-static void draw_audio(struct palkki *p, struct canvas *c);
+static void draw_audio(struct palkki *p, struct bar *b, struct canvas *c);
 
 static void draw(struct bar *b, struct canvas *c) {
     struct palkki *p = b->p;
@@ -989,7 +1036,7 @@ static void draw(struct bar *b, struct canvas *c) {
     }
     draw_toplevels(p, b, c);
     draw_tray(p, c);
-    draw_audio(p, c);
+    draw_audio(p, b, c);
     draw_wifi(p, b, c);
     draw_clock(p, c);
 }
@@ -1628,6 +1675,7 @@ static const struct xdg_surface_listener menu_surface_listener;
 static const struct xdg_popup_listener menu_popup_listener;
 static void calendar_close(struct palkki *p);
 static void wifi_panel_close(struct palkki *p);
+static void audio_panel_close(struct palkki *p);
 static void menu_close(struct palkki *p);
 
 /*
@@ -1640,6 +1688,7 @@ static bool popup_prepare(struct palkki *p) {
     }
     menu_close(p);
     wifi_panel_close(p);
+    audio_panel_close(p);
     if (p->menu_request.item != nullptr) {
         tray_item_close_menu(p->menu_request.item); // a tray menu still loading: drop it
         p->menu_request.item = nullptr;
@@ -1651,6 +1700,7 @@ static void menu_open_level(struct palkki *p, int k, struct tray_menu_node *node
     if (k == 0) {
         calendar_close(p); // one popup holds the grab
         wifi_panel_close(p);
+        audio_panel_close(p);
     }
     struct menu_level *l = &p->menu.levels[k];
     *l = (struct menu_level){.node = node, .hover = -1};
@@ -2832,12 +2882,13 @@ static struct wifi_hit wifi_panel_hit(struct palkki *p, double x, double y) {
 
 /* ---------- Wi-Fi panel surface ---------- */
 
-static struct xdg_positioner *wifi_positioner(struct palkki *p, int32_t height) {
-    struct wifi_panel *wp = &p->wifi_panel;
+/* Places a panel of the bar w x h above the icon at (icon_x, icon_w), their right edges lined up
+ * (the clock is to its right). */
+static struct xdg_positioner *panel_positioner(struct palkki *p, int32_t icon_x, int32_t icon_w,
+                                               int32_t w, int32_t h) {
     struct xdg_positioner *pos = xdg_wm_base_create_positioner(p->wm_base);
-    xdg_positioner_set_size(pos, WIFI_W, height);
-    // above the icon, right edges lined up (the clock is to its right)
-    xdg_positioner_set_anchor_rect(pos, wifi_slot_x(p, (int32_t)wp->bar->width), 0, WIFI_SLOT_W, 1);
+    xdg_positioner_set_size(pos, w, h);
+    xdg_positioner_set_anchor_rect(pos, icon_x, 0, icon_w, 1);
     xdg_positioner_set_anchor(pos, XDG_POSITIONER_ANCHOR_TOP_RIGHT);
     xdg_positioner_set_gravity(pos, XDG_POSITIONER_GRAVITY_TOP_LEFT);
     xdg_positioner_set_offset(pos, 0, -THUMB_GAP);
@@ -3071,7 +3122,8 @@ static void wifi_panel_open(struct palkki *p, struct bar *b, uint32_t serial) {
     wp->surface = wl_compositor_create_surface(p->compositor);
     wp->xdg_surface = xdg_wm_base_get_xdg_surface(p->wm_base, wp->surface);
     xdg_surface_add_listener(wp->xdg_surface, &wifi_surface_listener, p);
-    struct xdg_positioner *pos = wifi_positioner(p, wp->height);
+    struct xdg_positioner *pos =
+        panel_positioner(p, wifi_slot_x(p, (int32_t)b->width), WIFI_SLOT_W, WIFI_W, wp->height);
     wp->popup = xdg_surface_get_popup(wp->xdg_surface, nullptr, pos);
     xdg_positioner_destroy(pos);
     xdg_popup_add_listener(wp->popup, &wifi_popup_listener, p);
@@ -3287,7 +3339,7 @@ static int audio_level(int percent) {
     return percent <= 0 ? 0 : percent <= 33 ? 1 : percent <= 66 ? 2 : 3;
 }
 
-static void draw_audio(struct palkki *p, struct canvas *c) {
+static void draw_audio(struct palkki *p, struct bar *b, struct canvas *c) {
     if (audio_width(p) == 0) {
         return;
     }
@@ -3295,6 +3347,9 @@ static void draw_audio(struct palkki *p, struct canvas *c) {
     int32_t x = audio_slot_x(p, c->width);
     int32_t y = 1 + PAD;
     int32_t h = c->height - y - PAD;
+    if (p->audio_panel.open && p->audio_panel.bar == b) {
+        fill_rounded_rect(c, x, y, AUDIO_SLOT_W, h, 4, p->cfg.button_active);
+    }
     draw_speaker(c, x + (AUDIO_SLOT_W - TRAY_ICON_SIZE) / 2, y + (h - TRAY_ICON_SIZE) / 2,
                  TRAY_ICON_SIZE, audio_level(audio_percent(n)), n->mute, p->cfg.text,
                  wifi_unlit(p));
@@ -3319,10 +3374,457 @@ static int audio_scroll_percent(struct palkki *p) {
     return -percent;
 }
 
+/*
+ * The audio panel: an xdg_popup above the speaker, like the Wi-Fi panel. The default output with
+ * its slider and the other outputs to pick from, the same for the microphone, then a slider for
+ * every app playing sound. As there, layout, hit testing and drawing are one walk (audio_walk),
+ * and the height is fixed while it is open: the contents scroll instead.
+ */
+
+static struct audio_hit audio_hit_none(void) { return (struct audio_hit){AT_NONE, 0}; }
+
+static bool audio_hit_is(struct audio_hit a, enum audio_target target, uint32_t id) {
+    return a.target == target && a.id == id;
+}
+
+/* The panel's background: translucent like the bar, unless `audio_transparency = off`. */
+static uint32_t audio_panel_bg(const struct palkki *p, bool *translucent) {
+    uint32_t opaque_bg = p->cfg.background | 0xff000000;
+    *translucent = p->cfg.audio_transparency && opaque_bg != p->cfg.background;
+    return *translucent ? p->cfg.background : opaque_bg;
+}
+
+struct audio_walk {
+    struct palkki *p;
+    struct canvas *c; // the viewport, drawn scrolled; nullptr to only measure and hit-test
+    double hx, hy;    // the point to hit-test, in contents coordinates; hx < 0: none
+    struct audio_hit hit;
+    int32_t y; // where the next row goes, in contents coordinates
+};
+
+/* An element of the contents: hit-tests it; true if the caller should draw it. */
+static bool audio_walk_item(struct audio_walk *wk, int32_t x, int32_t y, int32_t w, int32_t h,
+                            enum audio_target target, uint32_t id) {
+    if (target != AT_NONE && wk->hx >= 0 && in_rect(wk->hx, wk->hy, x, y, w, h)) {
+        wk->hit = (struct audio_hit){target, id};
+    }
+    return wk->c != nullptr;
+}
+
+/* What the panel shows as n's volume: while its slider is dragged, where the pointer has it. */
+static int audio_shown_percent(const struct palkki *p, const struct audio_node *n) {
+    return p->audio_panel.drag_id == n->id ? p->audio_panel.drag_percent : audio_percent(n);
+}
+
+/* The percentage at the right end of a heading; returns the width it leaves free from x. */
+static int32_t audio_draw_percent(struct audio_walk *wk, int32_t x, int32_t sy, int32_t h,
+                                  const struct audio_node *n) {
+    struct palkki *p = wk->p;
+    char text[16];
+    snprintf(text, sizeof(text), "%d%%", audio_shown_percent(p, n));
+    int32_t w = text_width(small_font(p), text);
+    int32_t right = AUDIO_W - AUDIO_PAD - 8;
+    draw_text(wk->c, small_font(p), right - w, sy, h, w + 1, text, p->cfg.text_dim);
+    return right - w - 10 - x;
+}
+
+/* A slider row: the mute button, then the track. */
+static void audio_walk_slider(struct audio_walk *wk, const struct audio_node *n) {
+    struct palkki *p = wk->p;
+    const struct audio_panel *ap = &p->audio_panel;
+    int32_t y = wk->y, by = y + (AUDIO_SLIDER_H - AUDIO_MUTE_SIZE) / 2;
+    wk->y += AUDIO_SLIDER_H;
+    if (audio_walk_item(wk, AUDIO_PAD, by, AUDIO_MUTE_SIZE, AUDIO_MUTE_SIZE, AT_MUTE, n->id)) {
+        int32_t sy = by - ap->scroll, in = (AUDIO_MUTE_SIZE - TRAY_ICON_SIZE) / 2;
+        if (audio_hit_is(ap->hover, AT_MUTE, n->id)) {
+            fill_rounded_rect(wk->c, AUDIO_PAD, sy, AUDIO_MUTE_SIZE, AUDIO_MUTE_SIZE, 6,
+                              p->cfg.button_active);
+        }
+        if (n->kind == AUDIO_INPUT) {
+            draw_mic(wk->c, AUDIO_PAD + in, sy + in, TRAY_ICON_SIZE, n->mute, p->cfg.text);
+        } else {
+            draw_speaker(wk->c, AUDIO_PAD + in, sy + in, TRAY_ICON_SIZE,
+                         audio_level(audio_shown_percent(p, n)), n->mute, p->cfg.text,
+                         wifi_unlit(p));
+        }
+    }
+    // the clickable part is the whole row, and past the track's ends so 0 and 100% are easy to hit
+    if (audio_walk_item(wk, AUDIO_TRACK_X - 8, y, AUDIO_TRACK_W + 16, AUDIO_SLIDER_H, AT_SLIDER,
+                        n->id)) {
+        int32_t mid = y - ap->scroll + AUDIO_SLIDER_H / 2;
+        int percent = audio_shown_percent(p, n);
+        int32_t at = AUDIO_TRACK_W * (percent > 100 ? 100 : percent) / 100;
+        uint32_t color = n->mute ? p->cfg.text_dim : p->cfg.accent;
+        fill_rounded_rect(wk->c, AUDIO_TRACK_X, mid - 2, AUDIO_TRACK_W, 4, 2,
+                          mix_color(p->cfg.button | 0xff000000, p->cfg.text, 25));
+        fill_rounded_rect(wk->c, AUDIO_TRACK_X, mid - 2, at, 4, 2, color);
+        bool hot =
+            ap->drag_id != 0 ? ap->drag_id == n->id : audio_hit_is(ap->hover, AT_SLIDER, n->id);
+        int32_t r = hot ? 8 : 6;
+        fill_rounded_rect(wk->c, AUDIO_TRACK_X + at - r, mid - r, 2 * r, 2 * r, r, color);
+    }
+}
+
+/* "Headphones – Built-in Audio": the card's port in use, if it has one, and the device. */
+static void audio_device_name(const struct palkki *p, const struct audio_node *n, char *out,
+                              size_t size) {
+    const char *port = audio_port(&p->audio, n);
+    const char *label = n->label != nullptr ? n->label : "Unknown device";
+    snprintf(out, size, "%s%s%s", port != nullptr ? port : "", port != nullptr ? " – " : "", label);
+}
+
+/* The default output's or input's heading and slider, and the devices when there is a choice. */
+static void audio_walk_devices(struct audio_walk *wk, enum audio_kind kind, const char *title) {
+    struct palkki *p = wk->p;
+    const struct audio *a = &p->audio;
+    const struct audio_node *n = audio_default(a, kind);
+    if (n == nullptr) {
+        return;
+    }
+    size_t choices = 0;
+    for (size_t i = 0; i < a->node_count; i++) {
+        choices += a->nodes[i]->kind == kind && audio_node_visible(a->nodes[i]);
+    }
+    char name[256];
+    if (wk->c != nullptr) {
+        int32_t sy = wk->y - p->audio_panel.scroll, x = AUDIO_PAD + 6;
+        int32_t avail = audio_draw_percent(wk, x, sy, AUDIO_HEADER_H, n);
+        draw_text(wk->c, &p->font, x, sy, AUDIO_HEADER_H, avail, title, p->cfg.text);
+        int32_t title_w = text_width(&p->font, title) + 10;
+        if (choices < 2 && avail > title_w) { // else the list says it
+            audio_device_name(p, n, name, sizeof(name));
+            draw_text(wk->c, small_font(p), x + title_w, sy, AUDIO_HEADER_H, avail - title_w, name,
+                      p->cfg.text_dim);
+        }
+    }
+    wk->y += AUDIO_HEADER_H;
+    audio_walk_slider(wk, n);
+    for (size_t i = 0; choices > 1 && i < a->node_count; i++) {
+        const struct audio_node *d = a->nodes[i];
+        if (d->kind != kind || !audio_node_visible(d)) {
+            continue;
+        }
+        int32_t x = AUDIO_PAD, w = AUDIO_W - 2 * AUDIO_PAD;
+        if (audio_walk_item(wk, x, wk->y, w, AUDIO_DEVICE_H, AT_DEVICE, d->id)) {
+            int32_t sy = wk->y - p->audio_panel.scroll;
+            if (audio_hit_is(p->audio_panel.hover, AT_DEVICE, d->id)) {
+                fill_rounded_rect(wk->c, x, sy, w, AUDIO_DEVICE_H, 6, p->cfg.button_active);
+            }
+            // a radio button: a ring, with a dot in the one in use
+            int32_t rx = x + (AUDIO_MUTE_SIZE - 14) / 2, ry = sy + (AUDIO_DEVICE_H - 14) / 2;
+            fill_rounded_rect(wk->c, rx, ry, 14, 14, 7, d == n ? p->cfg.accent : p->cfg.text_dim);
+            fill_rounded_rect(wk->c, rx + 2, ry + 2, 10, 10, 5, p->cfg.background | 0xff000000);
+            if (d == n) {
+                fill_rounded_rect(wk->c, rx + 4, ry + 4, 6, 6, 3, p->cfg.accent);
+            }
+            audio_device_name(p, d, name, sizeof(name));
+            int32_t tx = x + AUDIO_MUTE_SIZE + 4;
+            draw_text(wk->c, &p->font, tx, sy, AUDIO_DEVICE_H, x + w - 8 - tx, name, p->cfg.text);
+        }
+        wk->y += AUDIO_DEVICE_H;
+    }
+}
+
+/* A line between sections. */
+static void audio_walk_separator(struct audio_walk *wk) {
+    if (wk->c != nullptr) {
+        fill_rect(wk->c, AUDIO_PAD, wk->y - wk->p->audio_panel.scroll + AUDIO_SEP_H / 2,
+                  AUDIO_W - 2 * AUDIO_PAD, 1, wk->p->cfg.button);
+    }
+    wk->y += AUDIO_SEP_H;
+}
+
+static void audio_walk_app(struct audio_walk *wk, const struct audio_node *n) {
+    struct palkki *p = wk->p;
+    if (wk->c != nullptr) {
+        int32_t sy = wk->y - p->audio_panel.scroll;
+        const char *label = n->label != nullptr ? n->label : "Unknown app";
+        struct app_icon *icon = app_icon_get(p, n->binary != nullptr ? n->binary : label);
+        int32_t x = AUDIO_PAD;
+        if (icon != nullptr && icon->icon.pixels != nullptr) {
+            draw_icon_centered(wk->c, &icon->icon, x, sy, AUDIO_MUTE_SIZE, AUDIO_HEADER_H,
+                               WINDOW_ICON_SIZE, audio_panel_bg(p, &(bool){false}), 0);
+        } else {
+            fill_rounded_rect(wk->c, x + (AUDIO_MUTE_SIZE - 8) / 2, sy + (AUDIO_HEADER_H - 8) / 2,
+                              8, 8, 4, p->cfg.text_dim);
+        }
+        x += AUDIO_MUTE_SIZE + 4;
+        int32_t avail = audio_draw_percent(wk, x, sy, AUDIO_HEADER_H, n);
+        draw_text(wk->c, &p->font, x, sy, AUDIO_HEADER_H, avail, label, p->cfg.text);
+        int32_t label_w = text_width(&p->font, label) + 10;
+        if (n->media != nullptr && avail > label_w) {
+            draw_text(wk->c, small_font(p), x + label_w, sy, AUDIO_HEADER_H, avail - label_w,
+                      n->media, p->cfg.text_dim);
+        }
+    }
+    wk->y += AUDIO_HEADER_H;
+    audio_walk_slider(wk, n);
+}
+
+static void audio_walk(struct audio_walk *wk) {
+    const struct audio *a = &wk->p->audio;
+    wk->hit = audio_hit_none();
+    wk->y = 0;
+    audio_walk_devices(wk, AUDIO_OUTPUT, "Output");
+    if (audio_default(a, AUDIO_INPUT) != nullptr) {
+        audio_walk_separator(wk);
+        audio_walk_devices(wk, AUDIO_INPUT, "Microphone");
+    }
+    bool first = true;
+    for (size_t i = 0; i < a->node_count; i++) {
+        if (a->nodes[i]->kind == AUDIO_APP && audio_node_visible(a->nodes[i])) {
+            if (first) {
+                audio_walk_separator(wk);
+                first = false;
+            }
+            audio_walk_app(wk, a->nodes[i]);
+        }
+    }
+}
+
+/* Measures the contents and keeps the scroll offset within them; returns their height. */
+static int32_t audio_panel_layout(struct palkki *p) {
+    struct audio_walk wk = {.p = p, .hx = -1};
+    audio_walk(&wk);
+    int32_t max = wk.y - (p->audio_panel.height - 2 * AUDIO_PAD);
+    int32_t *scroll = &p->audio_panel.scroll;
+    *scroll = *scroll > max ? max : *scroll;
+    *scroll = *scroll < 0 ? 0 : *scroll;
+    return wk.y;
+}
+
+static struct audio_hit audio_panel_hit(struct palkki *p, double x, double y) {
+    if (x < 0 || x >= AUDIO_W || y < AUDIO_PAD || y >= p->audio_panel.height - AUDIO_PAD) {
+        return audio_hit_none();
+    }
+    audio_panel_layout(p);
+    struct audio_walk wk = {.p = p, .hx = x, .hy = y - AUDIO_PAD + p->audio_panel.scroll};
+    audio_walk(&wk);
+    return wk.hit;
+}
+
+static const struct wl_callback_listener audio_frame_listener;
+
+/* Draws the panel, now or, with a frame in flight, once that is shown: a slider drag changes it
+ * faster than the screen refreshes, and the last change must not be the one dropped. */
+static void audio_panel_draw(struct palkki *p) {
+    struct audio_panel *ap = &p->audio_panel;
+    ap->dirty = true;
+    if (!ap->open || !ap->configured || ap->frame != nullptr) {
+        return;
+    }
+    struct palkki_buffer *buf =
+        acquire_free_buffer(ap->buffers, p->shm, AUDIO_W, ap->height, nullptr);
+    if (buf == nullptr) {
+        return;
+    }
+    int32_t content_h = audio_panel_layout(p);
+    struct canvas c = {.pixels = buf->pixels, .width = AUDIO_W, .height = ap->height};
+    bool translucent;
+    fill_rect(&c, 0, 0, c.width, c.height, audio_panel_bg(p, &translucent));
+    struct canvas view = {.pixels = c.pixels + (size_t)AUDIO_PAD * AUDIO_W,
+                          .width = AUDIO_W,
+                          .height = ap->height - 2 * AUDIO_PAD};
+    struct audio_walk wk = {.p = p, .c = &view, .hx = -1};
+    audio_walk(&wk);
+    if (content_h > view.height) {
+        // scrollbar along the right edge
+        int32_t bar_h = view.height * view.height / content_h;
+        int32_t bar_y = ap->scroll * (view.height - bar_h) / (content_h - view.height);
+        fill_rounded_rect(&view, AUDIO_W - 5, bar_y, 3, bar_h, 1, p->cfg.text_dim);
+    }
+    round_corners(&c, p->cfg.corner_radius);
+    surface_blur_update(p, &ap->blur, ap->surface, translucent, AUDIO_W, ap->height);
+    ap->frame = wl_surface_frame(ap->surface);
+    wl_callback_add_listener(ap->frame, &audio_frame_listener, p);
+    surface_present(ap->surface, buf);
+    ap->dirty = false;
+}
+
+static void on_audio_frame(void *data, struct wl_callback *callback,
+                           [[maybe_unused]] uint32_t time) {
+    struct palkki *p = data;
+    wl_callback_destroy(callback);
+    p->audio_panel.frame = nullptr;
+    if (p->audio_panel.dirty) {
+        audio_panel_draw(p);
+    }
+}
+
+static const struct wl_callback_listener audio_frame_listener = {.done = on_audio_frame};
+
+static void audio_panel_close(struct palkki *p) {
+    struct audio_panel *ap = &p->audio_panel;
+    if (!ap->open) {
+        return;
+    }
+    if (p->pointer_surface == ap->surface) {
+        p->pointer_surface = nullptr;
+    }
+    if (p->keyboard_surface == ap->surface) {
+        p->keyboard_surface = nullptr;
+    }
+    surface_blur_destroy(&ap->blur);
+    if (ap->frame != nullptr) {
+        wl_callback_destroy(ap->frame);
+    }
+    xdg_popup_destroy(ap->popup);
+    xdg_surface_destroy(ap->xdg_surface);
+    wl_surface_destroy(ap->surface);
+    for (int i = 0; i < BUFFER_COUNT; i++) {
+        buffer_destroy(&ap->buffers[i]);
+    }
+    *ap = (struct audio_panel){};
+    schedule_redraw(p);
+}
+
+static void on_audio_surface_configure(void *data, struct xdg_surface *xdg_surface,
+                                       uint32_t serial) {
+    struct palkki *p = data;
+    xdg_surface_ack_configure(xdg_surface, serial);
+    p->audio_panel.configured = true;
+    audio_panel_draw(p);
+}
+
+static const struct xdg_surface_listener audio_surface_listener = {
+    .configure = on_audio_surface_configure,
+};
+
+static void on_audio_popup_configure([[maybe_unused]] void *data,
+                                     [[maybe_unused]] struct xdg_popup *popup,
+                                     [[maybe_unused]] int32_t x, [[maybe_unused]] int32_t y,
+                                     [[maybe_unused]] int32_t width,
+                                     [[maybe_unused]] int32_t height) {}
+
+static void on_audio_popup_done(void *data, [[maybe_unused]] struct xdg_popup *popup) {
+    struct palkki *p = data;
+    // a click outside closed it: if that was the icon, stay closed (as the calendar does)
+    p->audio_dismissed = !p->audio_panel.closing;
+    audio_panel_close(p);
+}
+
+static void on_audio_popup_repositioned([[maybe_unused]] void *data,
+                                        [[maybe_unused]] struct xdg_popup *popup,
+                                        [[maybe_unused]] uint32_t token) {}
+
+static const struct xdg_popup_listener audio_popup_listener = {
+    .configure = on_audio_popup_configure,
+    .popup_done = on_audio_popup_done,
+    .repositioned = on_audio_popup_repositioned,
+};
+
+static void audio_panel_open(struct palkki *p, struct bar *b, uint32_t serial) {
+    if (!popup_prepare(p)) {
+        return;
+    }
+    calendar_close(p);
+    thumbnail_hide(p);
+    struct audio_panel *ap = &p->audio_panel;
+    *ap = (struct audio_panel){.open = true, .bar = b};
+    int32_t height = audio_panel_layout(p) + 2 * AUDIO_PAD;
+    ap->height = height > AUDIO_MAX_H ? AUDIO_MAX_H : height;
+    ap->surface = wl_compositor_create_surface(p->compositor);
+    ap->xdg_surface = xdg_wm_base_get_xdg_surface(p->wm_base, ap->surface);
+    xdg_surface_add_listener(ap->xdg_surface, &audio_surface_listener, p);
+    struct xdg_positioner *pos =
+        panel_positioner(p, audio_slot_x(p, (int32_t)b->width), AUDIO_SLOT_W, AUDIO_W, ap->height);
+    ap->popup = xdg_surface_get_popup(ap->xdg_surface, nullptr, pos);
+    xdg_positioner_destroy(pos);
+    xdg_popup_add_listener(ap->popup, &audio_popup_listener, p);
+    zwlr_layer_surface_v1_get_popup(b->layer_surface, ap->popup);
+    xdg_popup_grab(ap->popup, p->seat, serial);
+    wl_surface_commit(ap->surface); // no buffer yet: attached on configure
+    schedule_redraw(p);             // light the icon
+}
+
+static void audio_panel_hover(struct palkki *p, double x, double y) {
+    struct audio_hit hit = x < 0 ? audio_hit_none() : audio_panel_hit(p, x, y);
+    if (!audio_hit_is(hit, p->audio_panel.hover.target, p->audio_panel.hover.id)) {
+        p->audio_panel.hover = hit;
+        audio_panel_draw(p);
+    }
+}
+
+/* The pointer is at x with a slider held. PipeWire is only told of whole percent changes, so a
+ * fast mouse doesn't flood it. */
+static void audio_drag_to(struct palkki *p, double x) {
+    struct audio_panel *ap = &p->audio_panel;
+    double at = (x - AUDIO_TRACK_X) / AUDIO_TRACK_W;
+    int percent = (int)((at < 0 ? 0 : at > 1 ? 1 : at) * 100 + 0.5);
+    if (percent != ap->drag_percent) {
+        ap->drag_percent = percent;
+        audio_set_volume(&p->audio, ap->drag_id, (float)percent / 100);
+        audio_panel_draw(p);
+    }
+}
+
+static void audio_drag_end(struct palkki *p) {
+    if (p->audio_panel.drag_id != 0) {
+        p->audio_panel.drag_id = 0;
+        p->audio_panel.hover = audio_panel_hit(p, p->pointer_x, p->pointer_y);
+        audio_panel_draw(p);
+    }
+}
+
+static void audio_panel_click(struct palkki *p, double x, double y) {
+    struct audio_panel *ap = &p->audio_panel;
+    struct audio_hit hit = audio_panel_hit(p, x, y);
+    const struct audio_node *n = audio_node(&p->audio, hit.id);
+    if (hit.target == AT_NONE || n == nullptr) {
+        return;
+    }
+    switch (hit.target) {
+    case AT_MUTE:
+        audio_set_mute(&p->audio, n->id, !n->mute);
+        break;
+    case AT_SLIDER:
+        ap->drag_id = n->id;
+        ap->drag_percent = -1; // so that the press itself sets it
+        audio_drag_to(p, x);
+        break;
+    case AT_DEVICE:
+        audio_set_default(&p->audio, n->id);
+        break;
+    case AT_NONE:
+        break;
+    }
+}
+
+/* This wl_pointer frame's scrolling over the panel: a slider's volume, else the contents. */
+static void audio_panel_scroll(struct palkki *p) {
+    struct audio_panel *ap = &p->audio_panel;
+    if (ap->drag_id != 0) {
+        return;
+    }
+    if (ap->hover.target == AT_SLIDER) {
+        int percent = audio_scroll_percent(p);
+        if (percent != 0) {
+            audio_step(&p->audio, ap->hover.id, percent);
+        }
+        return;
+    }
+    int32_t old = ap->scroll;
+    ap->scroll +=
+        p->axis_discrete != 0 ? p->axis_discrete * AUDIO_SLIDER_H : (int32_t)p->axis_value;
+    audio_panel_layout(p); // clamps it
+    if (ap->scroll != old) {
+        ap->hover = audio_panel_hit(p, p->pointer_x, p->pointer_y);
+        audio_panel_draw(p);
+    }
+}
+
 static void on_audio_changed(void *data) {
     struct palkki *p = data;
     schedule_redraw(p);
     bool shown = audio_width(p) > 0;
+    if (!shown) {
+        audio_panel_close(p); // no output left, or PipeWire stopped
+    } else if (p->audio_panel.open) {
+        if (audio_node(&p->audio, p->audio_panel.drag_id) == nullptr) {
+            p->audio_panel.drag_id = 0; // gone while its slider was held
+        }
+        audio_panel_draw(p);
+    }
     if (shown != p->audio_shown) {
         p->audio_shown = shown;
         update_hover(p); // the window buttons moved
@@ -3346,6 +3848,8 @@ static void audio_stop(struct palkki *p) {
     if (!p->audio_ok) {
         return;
     }
+    audio_panel_close(p);
+    p->audio_dismissed = false;
     audio_finish(&p->audio);
     p->audio_ok = false;
     on_audio_changed(p);
@@ -3476,7 +3980,8 @@ static void on_pointer_enter(void *data, [[maybe_unused]] struct wl_pointer *poi
     bool on_thumb = surface != nullptr && surface == p->thumb.surface;
     bool on_calendar = surface != nullptr && surface == p->calendar.surface;
     bool on_wifi = surface != nullptr && surface == p->wifi_panel.surface;
-    if (b == nullptr && k < 0 && !on_thumb && !on_calendar && !on_wifi) {
+    bool on_audio = surface != nullptr && surface == p->audio_panel.surface;
+    if (b == nullptr && k < 0 && !on_thumb && !on_calendar && !on_wifi && !on_audio) {
         return;
     }
     if (p->cursor_shape_device != nullptr) {
@@ -3496,6 +4001,10 @@ static void on_pointer_enter(void *data, [[maybe_unused]] struct wl_pointer *poi
     }
     if (on_wifi) {
         wifi_panel_hover(p, p->pointer_x, p->pointer_y);
+        return;
+    }
+    if (on_audio) {
+        audio_panel_hover(p, p->pointer_x, p->pointer_y);
         return;
     }
     if (on_thumb) {
@@ -3525,6 +4034,11 @@ static void on_pointer_leave(void *data, [[maybe_unused]] struct wl_pointer *poi
         wifi_panel_hover(p, -1, -1);
         return;
     }
+    if (surface != nullptr && surface == p->audio_panel.surface) {
+        p->audio_panel.drag_id = 0; // the button's release would go elsewhere
+        audio_panel_hover(p, -1, -1);
+        return;
+    }
     if (surface != nullptr && surface == p->thumb.surface) {
         hover_changed(p); // hides it, unless the pointer went back onto its button
         return;
@@ -3552,6 +4066,7 @@ static void dismissals_clear(struct palkki *p) {
     p->power_menu_dismissed = false;
     p->calendar_dismissed = false;
     p->wifi_dismissed = false;
+    p->audio_dismissed = false;
 }
 
 static void on_pointer_motion(void *data, [[maybe_unused]] struct wl_pointer *pointer,
@@ -3571,6 +4086,14 @@ static void on_pointer_motion(void *data, [[maybe_unused]] struct wl_pointer *po
     }
     if (p->pointer_surface != nullptr && p->pointer_surface == p->wifi_panel.surface) {
         wifi_panel_hover(p, p->pointer_x, p->pointer_y);
+        return;
+    }
+    if (p->pointer_surface != nullptr && p->pointer_surface == p->audio_panel.surface) {
+        if (p->audio_panel.drag_id != 0) {
+            audio_drag_to(p, p->pointer_x);
+        } else {
+            audio_panel_hover(p, p->pointer_x, p->pointer_y);
+        }
         return;
     }
     struct tray_item *pressed = p->tray_press.item;
@@ -3655,6 +4178,7 @@ static void on_pointer_button(void *data, [[maybe_unused]] struct wl_pointer *po
         if (button == BTN_LEFT) {
             tray_release(p);
             task_release(p);
+            audio_drag_end(p);
         }
         return;
     }
@@ -3684,6 +4208,15 @@ static void on_pointer_button(void *data, [[maybe_unused]] struct wl_pointer *po
             p->wifi_panel.closing = true; // as for the calendar: popup_done follows
         } else if (button == BTN_LEFT) {
             wifi_panel_click(p, p->pointer_x, p->pointer_y);
+        }
+        return;
+    }
+    if (p->pointer_surface != nullptr && p->pointer_surface == p->audio_panel.surface) {
+        if (p->pointer_x < 0 || p->pointer_y < 0 || p->pointer_x >= AUDIO_W ||
+            p->pointer_y >= p->audio_panel.height) {
+            p->audio_panel.closing = true; // likewise
+        } else if (button == BTN_LEFT) {
+            audio_panel_click(p, p->pointer_x, p->pointer_y);
         }
         return;
     }
@@ -3729,10 +4262,16 @@ static void on_pointer_button(void *data, [[maybe_unused]] struct wl_pointer *po
         }
         return;
     }
+    bool audio_dismissed = p->audio_dismissed;
+    p->audio_dismissed = false;
     if (on_audio_slot(p, b)) {
         const struct audio_node *n = audio_default(&p->audio, AUDIO_OUTPUT);
         if (button == BTN_RIGHT) {
             audio_set_mute(&p->audio, n->id, !n->mute);
+        } else if (button == BTN_LEFT && p->audio_panel.open) {
+            audio_panel_close(p);
+        } else if (button == BTN_LEFT && !audio_dismissed) { // this click may have closed it
+            audio_panel_open(p, b, serial);
         }
         return;
     }
@@ -3824,6 +4363,10 @@ static void on_pointer_frame(void *data, [[maybe_unused]] struct wl_pointer *poi
             wifi_panel_scroll(p, p->axis_value);
         }
     }
+    if ((p->axis_discrete != 0 || p->axis_value != 0) && p->pointer_surface != nullptr &&
+        p->pointer_surface == p->audio_panel.surface) {
+        audio_panel_scroll(p);
+    }
     // over the speaker on a bar it changes the volume
     if ((p->axis_discrete != 0 || p->axis_value != 0) && p->pointer_bar != nullptr &&
         p->pointer_surface == p->pointer_bar->surface && on_audio_slot(p, p->pointer_bar)) {
@@ -3884,8 +4427,8 @@ static void release_pointer(struct palkki *p) {
 
 /* ---------- keyboard ---------- */
 /*
- * Keys reach palkki only while the Wi-Fi panel is open: its popup grab gets keyboard focus
- * (the bar's layer surface needs no keyboard interactivity for that). Only the panel's
+ * Keys reach palkki only while the Wi-Fi or audio panel is open: a popup grab gets keyboard focus
+ * (the bar's layer surface needs no keyboard interactivity for that). Only the Wi-Fi panel's
  * password field and Escape use them. xkbcommon turns them into text
  * with the user's layout; held keys repeat at the compositor's rate through repeat_fd.
  */
@@ -3899,10 +4442,16 @@ static void key_repeat_stop(struct palkki *p) {
 
 /* Key keycode (xkb's) pressed or repeating: handed to the panel as a keysym and its text. */
 static void key_act(struct palkki *p, uint32_t keycode) {
-    if (p->xkb_state == nullptr || !p->wifi_panel.open) {
+    if (p->xkb_state == nullptr || (!p->wifi_panel.open && !p->audio_panel.open)) {
         return;
     }
     xkb_keysym_t sym = xkb_state_key_get_one_sym(p->xkb_state, keycode);
+    if (p->audio_panel.open) {
+        if (sym == XKB_KEY_Escape) {
+            audio_panel_close(p);
+        }
+        return;
+    }
     char utf8[16];
     xkb_state_key_get_utf8(p->xkb_state, keycode, utf8, sizeof(utf8));
     bool ctrl =
@@ -4284,6 +4833,9 @@ static void bar_destroy(struct bar *b) {
     if (p->wifi_panel.bar == b) {
         wifi_panel_close(p);
     }
+    if (p->audio_panel.bar == b) {
+        audio_panel_close(p);
+    }
     if (p->menu_request.bar == b) {
         p->menu_request.bar = nullptr;
     }
@@ -4652,6 +5204,7 @@ static void on_config_changed(struct palkki *p) {
     } else {
         audio_stop(p);
     }
+    audio_panel_draw(p); // `audio_transparency`
     if (p->thumb.surface != nullptr && p->thumb.capture.pixels != nullptr) {
         thumbnail_present(p); // likewise for the thumbnail
     }
