@@ -19,6 +19,7 @@ constexpr char AP_IFACE[] = "org.freedesktop.NetworkManager.AccessPoint";
 constexpr char SETTINGS_PATH[] = "/org/freedesktop/NetworkManager/Settings";
 constexpr char SETTINGS_IFACE[] = "org.freedesktop.NetworkManager.Settings";
 constexpr char CONNECTION_IFACE[] = "org.freedesktop.NetworkManager.Settings.Connection";
+constexpr char ACTIVE_IFACE[] = "org.freedesktop.NetworkManager.Connection.Active";
 constexpr char AGENT_MANAGER_PATH[] = "/org/freedesktop/NetworkManager/AgentManager";
 constexpr char AGENT_MANAGER_IFACE[] = "org.freedesktop.NetworkManager.AgentManager";
 constexpr char AGENT_PATH[] = "/org/freedesktop/NetworkManager/SecretAgent";
@@ -568,26 +569,66 @@ static int nm_prop(void *ctx, const char *name, sd_bus_message *m) {
     return 0;
 }
 
+/* An object path property, synchronously; nullptr on failure or for "/". */
+static char *get_path_property(struct wifi *w, const char *path, const char *iface,
+                               const char *name) {
+    sd_bus_message *reply = nullptr;
+    const char *value = nullptr;
+    char *out = nullptr;
+    if (sd_bus_get_property(w->bus, NM_NAME, path, iface, name, nullptr, &reply, "o") >= 0 &&
+        sd_bus_message_read(reply, "o", &value) >= 0 && strcmp(value, "/") != 0) {
+        out = strdup(value);
+    }
+    sd_bus_message_unref(reply);
+    return out;
+}
+
+/* The profile the device is connected with now (its active connection's), or nullptr. */
+static char *device_profile(struct wifi *w) {
+    char *active = get_path_property(w, w->device, DEVICE_IFACE, "ActiveConnection");
+    char *profile =
+        active != nullptr ? get_path_property(w, active, ACTIVE_IFACE, "Connection") : nullptr;
+    free(active);
+    return profile;
+}
+
+/* Deletes the profile wifi_connect made, which never got connected. */
+static void added_conn_drop(struct wifi *w) {
+    sd_bus_call_method_async(w->bus, nullptr, NM_NAME, w->added_conn, CONNECTION_IFACE, "Delete",
+                             nullptr, nullptr, "");
+    free(w->added_conn);
+    w->added_conn = nullptr;
+}
+
 static int device_prop(void *ctx, const char *name, sd_bus_message *m) {
     struct wifi *w = ctx;
     if (strcmp(name, "State") == 0) {
         uint32_t old = w->device_state;
         int r = read_variant_basic(m, 'u', &w->device_state);
         if (w->device_state != old) {
-            if (w->device_state == STATE_ACTIVATED) {
-                free(w->added_conn); // joined: the new profile stays
-                w->added_conn = nullptr;
-            } else if (w->device_state == STATE_FAILED && w->added_conn != nullptr) {
-                // never connected (no password given, or the wrong one): don't keep it
-                sd_bus_call_method_async(w->bus, nullptr, NM_NAME, w->added_conn, CONNECTION_IFACE,
-                                         "Delete", nullptr, nullptr, "");
-                free(w->added_conn);
-                w->added_conn = nullptr;
-            }
             // the join ended, one way or another. Not at a disconnect coming from DEACTIVATING:
             // that is the old network going, before the new one starts.
             bool aborted = w->device_state == STATE_DISCONNECTED && old >= STATE_PREPARE &&
                            old < STATE_ACTIVATED;
+            if (w->added_conn != nullptr && w->device_state == STATE_ACTIVATED) {
+                // Connected, but maybe with another profile: picking another network (or nmcli
+                // doing so) while the new one waits for its password abandons it on the way
+                // through DEACTIVATING, and only this tells the two apart.
+                // Unknown (NM didn't say) counts as joined: keeping a profile too many is better
+                // than a later failure deleting one that works.
+                char *profile = device_profile(w);
+                if (profile != nullptr && strcmp(profile, w->added_conn) != 0) {
+                    added_conn_drop(w);
+                } else {
+                    free(w->added_conn); // joined: the new profile stays
+                    w->added_conn = nullptr;
+                }
+                free(profile);
+            } else if (w->added_conn != nullptr && (w->device_state == STATE_FAILED || aborted)) {
+                // never connected (no password given, the wrong one, or left waiting for one):
+                // don't keep it
+                added_conn_drop(w);
+            }
             if (w->device_state == STATE_ACTIVATED || w->device_state == STATE_FAILED ||
                 w->device_state < STATE_DISCONNECTED || aborted) {
                 free(w->pending_ssid);

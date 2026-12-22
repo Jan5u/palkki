@@ -257,10 +257,12 @@ network joined for the first time, a wrong or changed password), that network's 
 password field. Type the password (Show reveals it) and press Enter or Connect; Escape or Cancel
 declines, and so does closing the panel. Ctrl+A selects the whole password, to type over or
 delete it; Ctrl+U or Ctrl+Backspace clears it. NetworkManager keeps the password in the network's
-profile, as `nmcli` does. A request that comes while the panel is closed, from
-`nmcli connection up` say, puts a dot on the icon: click it to answer, within the couple of
-minutes NetworkManager waits. Only NetworkManager's own requests are answered. Run one secret
-agent: with nm-applet or GNOME Shell also running, either may ask.
+profile, as `nmcli` does. A network joined for the first time stays saved only if it connects:
+declining, giving up after a wrong password or picking another network first leaves no profile
+behind. A request that comes while the panel is closed, from `nmcli connection up` say, puts a
+dot on the icon: click it to answer, within the couple of minutes NetworkManager waits. Only
+NetworkManager's own requests are answered. Run one secret agent: with nm-applet or GNOME Shell
+also running, either may ask.
 
 The switch goes through polkit: NetworkManager allows it without a password in a local session,
 otherwise hyprpolkitagent asks. `wifi = off` removes the icon and palkki's agent.
