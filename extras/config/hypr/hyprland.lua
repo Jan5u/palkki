@@ -186,11 +186,30 @@ hl.gesture({
 ---------------------
 
 -- Tapping Super on its own (pressed and released with no other key) opens or closes fuzzel
--- (it has no toggle flag of its own: close it if open, else open it). Everything else is done
--- with the mouse: palkki for windows and power, title bars to move, maximize and close.
+-- (it has no toggle flag of its own: close it if open, else open it). Apart from Alt+Tab below,
+-- everything else is done with the mouse: palkki for windows and power, title bars to move,
+-- maximize and close.
 local toggleMenu = "pkill -x " .. menu .. " || " .. menu
 hl.bind("SUPER + Super_L", hl.dsp.exec_cmd(toggleMenu), { release = true })
 hl.bind("SUPER + Super_R", hl.dsp.exec_cmd(toggleMenu), { release = true })
+
+-- Alt+Tab and Alt+Shift+Tab cycle focus through the workspace's windows. Focus alone doesn't
+-- raise a floating window, so each step also brings the newly focused one to the top. Hyprland
+-- cycles in stacking order, which raising changes: forward takes the bottom window and raises
+-- it, rotating the stack. Backward has to rotate the other way (sink the current window to the
+-- bottom, then take the new top one); just raising the previous window would only swap the top
+-- two.
+local function cycleNext()
+    hl.dispatch(hl.dsp.window.cycle_next({ next = true }))
+    hl.dispatch(hl.dsp.window.bring_to_top())
+end
+local function cyclePrev()
+    hl.dispatch(hl.dsp.window.alter_zorder({ mode = "bottom" }))
+    hl.dispatch(hl.dsp.window.cycle_next({ next = false }))
+    hl.dispatch(hl.dsp.window.bring_to_top())
+end
+hl.bind("ALT + Tab",         cycleNext, { repeating = true })
+hl.bind("ALT + SHIFT + Tab", cyclePrev, { repeating = true })
 
 -- volume, brightness and media keys (wpctl, brightnessctl, playerctl)
 hl.bind("XF86AudioRaiseVolume", hl.dsp.exec_cmd("wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+"), { locked = true, repeating = true })
