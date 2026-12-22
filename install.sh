@@ -103,7 +103,7 @@ if $apps; then
     # (not `fc-list | grep -q`: grep quits early, fc-list dies of SIGPIPE and pipefail fails it)
     [[ -n $(fc-list 'JetBrainsMono Nerd Font' family 2>/dev/null) ]] ||
         { missing+=("JetBrains Mono Nerd Font (foot's font)"); pkgs+=(ttf-jetbrains-mono-nerd); }
-    [[ -d /usr/share/icons/breeze ]] || { missing+=("breeze icons (fuzzel's)"); pkgs+=(breeze-icons); }
+    [[ -d /usr/share/icons/breeze ]] || { missing+=("breeze icons (fuzzel's and dunst's)"); pkgs+=(breeze-icons); }
     [[ -d /usr/share/icons/Adwaita ]] || { missing+=("Adwaita icons (dunst's)"); pkgs+=(adwaita-icon-theme); }
     # what extras/config/hypr/hyprland.lua uses
     [[ -d /usr/share/icons/Breeze_Light ]] || { missing+=("Breeze_Light cursors"); pkgs+=(breeze-cursors); }
