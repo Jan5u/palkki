@@ -64,9 +64,9 @@ Build with no new warnings (`warning_level=2`).
   module is for. Keep both up to date when changing behavior.
 - A user-visible change updates `README.md` in the same commit: new config keys go in its
   tables, and plugin options in the example `hl.config` block.
-- Git: local repo with no remote. Commit each logical step with a message like
-  `area: what changed` (`bar:`, `plugin:`, `config:`, `README:`, ...). Never add a remote or
-  push.
+- Git: commit each logical step with a message like `area: what changed` (`bar:`, `plugin:`,
+  `config:`, `README:`, ...). The repo has a GitHub remote (`origin`), but only the user pushes:
+  never push, force-push, or add or change a remote, even when asked to commit.
 
 ## Plugin rules
 
