@@ -75,6 +75,13 @@ void draw_wifi_signal(struct canvas *c, int32_t x, int32_t y, int32_t size, int 
 void draw_refresh(struct canvas *c, int32_t x, int32_t y, int32_t size, float turn,
                   uint32_t color);
 
+constexpr int32_t BATTERY_NUB_W = 3; // right of the battery's body, with the gap between them
+
+/* A solid battery lying on its side: a w x h body at (x, y) with the nub to its right, in lit from
+ * the left up to percent and in unlit past it. Each color's alpha is its opacity. */
+void draw_battery(struct canvas *c, int32_t x, int32_t y, int32_t w, int32_t h, int percent,
+                  uint32_t lit, uint32_t unlit);
+
 /* Makes the canvas's corners transparent outside a radius r rounding, antialiased. */
 void round_corners(struct canvas *c, int32_t r);
 

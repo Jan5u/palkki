@@ -91,6 +91,8 @@ if [[ $plugin != disabled ]]; then
 fi
 pkg-config --exists gdk-pixbuf-2.0 ||
     warn "gdk-pixbuf2 not found: tray icons given by theme name won't show (optional)"
+command -v pw-play >/dev/null && [[ -d /usr/share/sounds/freedesktop ]] ||
+    warn "pw-play or sound-theme-freedesktop not found: battery notifications will be silent (optional)"
 
 if $apps; then
     for cmd in foot fuzzel dunst awww matugen; do

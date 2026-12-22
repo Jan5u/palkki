@@ -19,6 +19,7 @@
 #include <xkbcommon/xkbcommon.h>
 
 #include "apps.h"
+#include "battery.h"
 #include "calendar.h"
 #include "config.h"
 #include "cursor-shape-v1-client-protocol.h"
@@ -100,6 +101,17 @@ constexpr int WIFI_VISIBLE_ROWS = 8;      // the list scrolls past this many row
 constexpr double WIFI_SPIN_PERIOD = 1.0; // seconds per turn of the rescan icon while scanning
 constexpr double WIFI_SPIN_MAX = 15;     // stop spinning even if NM never reports the scan done
 constexpr size_t WIFI_PASSWORD_MAX = 256; // bytes; WPA allows 63 characters
+
+constexpr int32_t BATTERY_H = 12;       // the icon's body; its width fits "100" (battery_body_w)
+constexpr int32_t BATTERY_TEXT_PAD = 2; // left and right of the number in it
+constexpr int32_t BATTERY_PAD = 4;      // left and right of the icon in its cell
+constexpr uint32_t BATTERY_LOW_COLOR = 0xf38ba8; // titlebar_close's default
+constexpr int32_t BATTERY_POPUP_PAD = 12;
+constexpr int32_t BATTERY_TITLE_H = 24;
+constexpr int32_t BATTERY_LINE_H = 20;
+constexpr int32_t BATTERY_POPUP_W = 230;
+constexpr int32_t BATTERY_POPUP_H = 2 * BATTERY_POPUP_PAD + BATTERY_TITLE_H + 2 * BATTERY_LINE_H;
+
 constexpr int KEY_REPEAT_MAX = 8; // repeats acted on per timer wakeup, if palkki fell behind
 
 constexpr int32_t THUMB_MAX_W = 320; // captured window is scaled down to fit this box
@@ -313,6 +325,27 @@ struct wifi_panel {
     bool password_selected; // Ctrl+A: the next character replaces it all, Backspace clears it
 };
 
+enum battery_power : int32_t {
+    BATTERY_POWER_UNKNOWN,
+    BATTERY_POWER_PLUGGED,
+    BATTERY_POWER_UNPLUGGED,
+};
+
+enum battery_warning : int32_t { BATTERY_WARN_NONE, BATTERY_WARN_LOW, BATTERY_WARN_CRITICAL };
+
+/* The battery's details shown above its icon: an xdg_popup of the bar it was opened from. */
+struct battery_popup {
+    bool open;
+    struct bar *bar;
+    struct wl_surface *surface;
+    struct xdg_surface *xdg_surface;
+    struct xdg_popup *popup;
+    bool configured;
+    struct palkki_buffer buffers[BUFFER_COUNT];
+    struct surface_blur blur;
+    bool closing; // a press outside it, which the grab sent here; popup_done follows
+};
+
 /* The open menu: a tray item's dbusmenu, or the menu of a window's or pinned app's button. */
 struct menu {
     struct tray_item *item;     // a tray item's menu, or nullptr
@@ -407,6 +440,15 @@ struct palkki {
     bool wifi_ok;            // wifi is initialized (`wifi = on` and a system bus)
     struct wifi_panel wifi_panel;
     bool wifi_dismissed;                     // likewise, the Wi-Fi panel
+    struct battery battery;                  // UPower, on the system bus
+    bool battery_ok; // battery is initialized (`battery = on` and a system bus)
+    struct battery_popup battery_popup;
+    // the warning last sent since the charger was unplugged
+    enum battery_warning battery_warned;
+    bool battery_replugged;                  // the charger was plugged in after that warning
+    uint32_t battery_notification;           // the last one's id
+    enum battery_power battery_power;        // when last seen
+    bool battery_dismissed;                  // likewise, the battery popup
     struct pins pins;                        // apps pinned to the bar, leftmost first
     struct portal_chooser wallpaper_chooser; // "Change wallpaper…"'s file dialog, while open
     struct {
@@ -555,18 +597,37 @@ static int32_t tray_width(struct palkki *p) {
     return n == 0 ? 0 : n * TRAY_SLOT_W + PAD;
 }
 
-/* The Wi-Fi icon sits between the tray and the clock, when there is a wifi device. */
+static struct font *small_font(struct palkki *p);
+
+/* The battery icon's body, wide enough for "100" so nothing shifts as the number changes. */
+static int32_t battery_body_w(struct palkki *p) {
+    return text_width(small_font(p), "100") + 2 * BATTERY_TEXT_PAD;
+}
+
+/* The battery icon sits left of the clock, when there is a battery. */
+static int32_t battery_width(struct palkki *p) {
+    return p->battery_ok && battery_present(&p->battery)
+               ? battery_body_w(p) + BATTERY_NUB_W + 2 * BATTERY_PAD
+               : 0;
+}
+
+static int32_t battery_slot_x(struct palkki *p, int32_t bar_width) {
+    return bar_width - p->clock_width - battery_width(p);
+}
+
+/* The Wi-Fi icon sits between the tray and the battery, when there is a wifi device. */
 static int32_t wifi_width(struct palkki *p) {
     return p->wifi_ok && wifi_present(&p->wifi) ? WIFI_SLOT_W : 0;
 }
 
 static int32_t wifi_slot_x(struct palkki *p, int32_t bar_width) {
-    return bar_width - p->clock_width - wifi_width(p);
+    return battery_slot_x(p, bar_width) - wifi_width(p);
 }
 
-/* Window buttons fill [0, task_area_width) of the bar; tray, Wi-Fi and clock take the rest. */
+/* Window buttons fill [0, task_area_width) of the bar; tray, Wi-Fi, battery and clock
+ * take the rest. */
 static int32_t task_area_width(struct palkki *p, int32_t bar_width) {
-    return bar_width - tray_width(p) - wifi_width(p) - p->clock_width;
+    return wifi_slot_x(p, bar_width) - tray_width(p);
 }
 
 /* The tray item whose cell is under x on bar b, and that cell's left edge. */
@@ -960,6 +1021,7 @@ static void draw_tray(struct palkki *p, struct canvas *c) {
 }
 
 static void draw_wifi(struct palkki *p, struct bar *b, struct canvas *c);
+static void draw_battery_slot(struct palkki *p, struct bar *b, struct canvas *c);
 
 static void draw(struct bar *b, struct canvas *c) {
     struct palkki *p = b->p;
@@ -970,6 +1032,7 @@ static void draw(struct bar *b, struct canvas *c) {
     draw_toplevels(p, b, c);
     draw_tray(p, c);
     draw_wifi(p, b, c);
+    draw_battery_slot(p, b, c);
     draw_clock(p, c);
 }
 
@@ -1515,6 +1578,16 @@ static void draw_toggle(struct canvas *c, int32_t x, int32_t row_y, const struct
     fill_rect(c, x + s - 1, y, 1, s, color);
 }
 
+/* Menus and the battery popup are translucent like the bar, or as `menu_opacity` says, unless
+ * `menu_transparency = off`. */
+static uint32_t menu_background(const struct palkki *p) {
+    uint32_t bg = p->cfg.background;
+    if (p->cfg.menu_opacity >= 0) {
+        bg = (bg & 0xffffff) | (uint32_t)(p->cfg.menu_opacity * 255 + 50) / 100 << 24;
+    }
+    return p->cfg.menu_transparency ? bg : bg | 0xff000000;
+}
+
 static void menu_draw(struct palkki *p, struct menu_level *l) {
     if (!l->configured) {
         return;
@@ -1525,14 +1598,7 @@ static void menu_draw(struct palkki *p, struct menu_level *l) {
         return;
     }
     struct canvas c = {.pixels = buf->pixels, .width = l->width, .height = l->height};
-    // translucent like the bar, or as `menu_opacity` says, unless `menu_transparency = off`
-    uint32_t bg = p->cfg.background;
-    if (p->cfg.menu_opacity >= 0) {
-        bg = (bg & 0xffffff) | (uint32_t)(p->cfg.menu_opacity * 255 + 50) / 100 << 24;
-    }
-    if (!p->cfg.menu_transparency) {
-        bg |= 0xff000000;
-    }
+    uint32_t bg = menu_background(p);
     bool translucent = bg >> 24 != 0xff;
     fill_rect(&c, 0, 0, c.width, c.height, bg);
 
@@ -1607,6 +1673,7 @@ static const struct xdg_surface_listener menu_surface_listener;
 static const struct xdg_popup_listener menu_popup_listener;
 static void calendar_close(struct palkki *p);
 static void wifi_panel_close(struct palkki *p);
+static void battery_popup_close(struct palkki *p);
 static void menu_close(struct palkki *p);
 
 /*
@@ -1619,6 +1686,7 @@ static bool popup_prepare(struct palkki *p) {
     }
     menu_close(p);
     wifi_panel_close(p);
+    battery_popup_close(p);
     if (p->menu_request.item != nullptr) {
         tray_item_close_menu(p->menu_request.item); // a tray menu still loading: drop it
         p->menu_request.item = nullptr;
@@ -1630,6 +1698,7 @@ static void menu_open_level(struct palkki *p, int k, struct tray_menu_node *node
     if (k == 0) {
         calendar_close(p); // one popup holds the grab
         wifi_panel_close(p);
+        battery_popup_close(p);
     }
     struct menu_level *l = &p->menu.levels[k];
     *l = (struct menu_level){.node = node, .hover = -1};
@@ -2815,7 +2884,7 @@ static struct xdg_positioner *wifi_positioner(struct palkki *p, int32_t height) 
     struct wifi_panel *wp = &p->wifi_panel;
     struct xdg_positioner *pos = xdg_wm_base_create_positioner(p->wm_base);
     xdg_positioner_set_size(pos, WIFI_W, height);
-    // above the icon, right edges lined up (the clock is to its right)
+    // above the icon, right edges lined up (the battery and clock are to its right)
     xdg_positioner_set_anchor_rect(pos, wifi_slot_x(p, (int32_t)wp->bar->width), 0, WIFI_SLOT_W, 1);
     xdg_positioner_set_anchor(pos, XDG_POSITIONER_ANCHOR_TOP_RIGHT);
     xdg_positioner_set_gravity(pos, XDG_POSITIONER_GRAVITY_TOP_LEFT);
@@ -3259,6 +3328,356 @@ static void wifi_stop(struct palkki *p) {
     update_hover(p);
 }
 
+/* ---------- battery ---------- */
+/* The battery icon left of the clock, its charge as a number inside it, and a popup with the
+ * state, time left and power draw: an xdg_popup of the bar, like the calendar. */
+
+static void draw_battery_slot(struct palkki *p, struct bar *b, struct canvas *c) {
+    int32_t slot_w = battery_width(p);
+    if (slot_w == 0) {
+        return;
+    }
+    int32_t x = battery_slot_x(p, c->width);
+    int32_t y = 1 + PAD;
+    int32_t h = c->height - y - PAD;
+    if (p->battery_popup.open && p->battery_popup.bar == b) {
+        fill_rounded_rect(c, x, y, slot_w, h, 4, p->cfg.button_active);
+    }
+    uint32_t lit = p->cfg.text | 0xff000000;
+    if (battery_plugged(&p->battery)) {
+        lit = p->cfg.accent | 0xff000000;
+    } else if (battery_low(&p->battery)) {
+        lit = BATTERY_LOW_COLOR | 0xff000000;
+    }
+    // light enough that the dark number reads on it too, not only on the fill
+    uint32_t unlit = (lit & 0xffffff) | 0x98000000;
+    int percent = battery_percent(&p->battery);
+    int32_t body_x = x + BATTERY_PAD, body_w = battery_body_w(p);
+    int32_t body_y = y + (h - BATTERY_H) / 2;
+    draw_battery(c, body_x, body_y, body_w, BATTERY_H, percent, lit, unlit);
+    char text[16];
+    snprintf(text, sizeof(text), "%d", percent);
+    draw_text_centered(c, small_font(p), body_x, body_y, body_w, BATTERY_H, text,
+                       p->cfg.background | 0xff000000);
+}
+
+/* "Discharging, 1 h 30 min left" */
+static void battery_status(const struct battery *b, char *out, size_t size) {
+    const char *state = "Unknown state", *suffix = "";
+    switch (b->props.state) {
+    case BATTERY_CHARGING:
+        state = "Charging";
+        suffix = "to full";
+        break;
+    case BATTERY_DISCHARGING:
+        state = "Discharging";
+        suffix = "left";
+        break;
+    case BATTERY_EMPTY:
+        state = "Empty";
+        break;
+    case BATTERY_FULL:
+        state = "Fully charged";
+        break;
+    case BATTERY_PENDING_CHARGE:
+        state = "Plugged in, not charging";
+        break;
+    case BATTERY_PENDING_DISCHARGE:
+        state = "On battery";
+        break;
+    default:
+        break;
+    }
+    int min = battery_minutes(b);
+    if (min >= 60) {
+        snprintf(out, size, "%s, %d h %d min %s", state, min / 60, min % 60, suffix);
+    } else if (min > 0) {
+        snprintf(out, size, "%s, %d min %s", state, min, suffix);
+    } else {
+        snprintf(out, size, "%s", state);
+    }
+}
+
+static void battery_popup_draw(struct palkki *p) {
+    struct battery_popup *bp = &p->battery_popup;
+    if (!bp->open || !bp->configured) {
+        return;
+    }
+    struct palkki_buffer *buf =
+        acquire_free_buffer(bp->buffers, p->shm, BATTERY_POPUP_W, BATTERY_POPUP_H, nullptr);
+    if (buf == nullptr) {
+        return; // both busy: the next change draws it
+    }
+    struct canvas c = {.pixels = buf->pixels, .width = BATTERY_POPUP_W, .height = BATTERY_POPUP_H};
+    uint32_t bg = menu_background(p);
+    bool translucent = (bg >> 24) != 0xff;
+    fill_rect(&c, 0, 0, c.width, c.height, bg);
+
+    int32_t x = BATTERY_POPUP_PAD, y = BATTERY_POPUP_PAD, w = c.width - 2 * BATTERY_POPUP_PAD;
+    char text[96];
+    snprintf(text, sizeof(text), "%d%%", battery_percent(&p->battery));
+    int32_t tw = text_width(&p->font, text);
+    draw_text(&c, &p->font, x, y, BATTERY_TITLE_H, w - tw, "Battery", p->cfg.text);
+    draw_text(&c, &p->font, x + w - tw, y, BATTERY_TITLE_H, tw, text, p->cfg.text);
+    y += BATTERY_TITLE_H;
+    battery_status(&p->battery, text, sizeof(text));
+    draw_text(&c, small_font(p), x, y, BATTERY_LINE_H, w, text, p->cfg.text_dim);
+    y += BATTERY_LINE_H;
+    int dw = battery_deciwatts(&p->battery);
+    if (dw > 0) {
+        snprintf(text, sizeof(text), "%s %d.%d W",
+                 p->battery.props.state == BATTERY_CHARGING ? "Charging at" : "Power draw", dw / 10,
+                 dw % 10);
+        draw_text(&c, small_font(p), x, y, BATTERY_LINE_H, w, text, p->cfg.text_dim);
+    }
+
+    round_corners(&c, p->cfg.corner_radius);
+    surface_blur_update(p, &bp->blur, bp->surface, translucent, c.width, c.height);
+    surface_present(bp->surface, buf);
+}
+
+static void battery_popup_close(struct palkki *p) {
+    struct battery_popup *bp = &p->battery_popup;
+    if (!bp->open) {
+        return;
+    }
+    if (p->pointer_surface == bp->surface) {
+        p->pointer_surface = nullptr;
+    }
+    surface_blur_destroy(&bp->blur);
+    xdg_popup_destroy(bp->popup);
+    xdg_surface_destroy(bp->xdg_surface);
+    wl_surface_destroy(bp->surface);
+    for (int i = 0; i < BUFFER_COUNT; i++) {
+        buffer_destroy(&bp->buffers[i]);
+    }
+    *bp = (struct battery_popup){};
+    schedule_redraw(p);
+}
+
+static void on_battery_surface_configure(void *data, struct xdg_surface *xdg_surface,
+                                         uint32_t serial) {
+    struct palkki *p = data;
+    xdg_surface_ack_configure(xdg_surface, serial);
+    p->battery_popup.configured = true;
+    battery_popup_draw(p);
+}
+
+static const struct xdg_surface_listener battery_surface_listener = {
+    .configure = on_battery_surface_configure,
+};
+
+static void on_battery_popup_configure([[maybe_unused]] void *data,
+                                       [[maybe_unused]] struct xdg_popup *popup,
+                                       [[maybe_unused]] int32_t x, [[maybe_unused]] int32_t y,
+                                       [[maybe_unused]] int32_t width,
+                                       [[maybe_unused]] int32_t height) {}
+
+static void on_battery_popup_done(void *data, [[maybe_unused]] struct xdg_popup *popup) {
+    struct palkki *p = data;
+    // a click outside closed it: if that was the icon, stay closed (as the calendar does)
+    p->battery_dismissed = !p->battery_popup.closing;
+    battery_popup_close(p);
+}
+
+static void on_battery_popup_repositioned([[maybe_unused]] void *data,
+                                          [[maybe_unused]] struct xdg_popup *popup,
+                                          [[maybe_unused]] uint32_t token) {}
+
+static const struct xdg_popup_listener battery_popup_listener = {
+    .configure = on_battery_popup_configure,
+    .popup_done = on_battery_popup_done,
+    .repositioned = on_battery_popup_repositioned,
+};
+
+static void battery_popup_open(struct palkki *p, struct bar *b, uint32_t serial) {
+    if (!popup_prepare(p)) {
+        return;
+    }
+    calendar_close(p);
+    thumbnail_hide(p);
+    struct battery_popup *bp = &p->battery_popup;
+    *bp = (struct battery_popup){.open = true, .bar = b};
+    bp->surface = wl_compositor_create_surface(p->compositor);
+    bp->xdg_surface = xdg_wm_base_get_xdg_surface(p->wm_base, bp->surface);
+    xdg_surface_add_listener(bp->xdg_surface, &battery_surface_listener, p);
+    struct xdg_positioner *pos = xdg_wm_base_create_positioner(p->wm_base);
+    xdg_positioner_set_size(pos, BATTERY_POPUP_W, BATTERY_POPUP_H);
+    // above the icon, right edges lined up
+    xdg_positioner_set_anchor_rect(pos, battery_slot_x(p, (int32_t)b->width), 0, battery_width(p),
+                                   1);
+    xdg_positioner_set_anchor(pos, XDG_POSITIONER_ANCHOR_TOP_RIGHT);
+    xdg_positioner_set_gravity(pos, XDG_POSITIONER_GRAVITY_TOP_LEFT);
+    xdg_positioner_set_offset(pos, 0, -THUMB_GAP);
+    xdg_positioner_set_constraint_adjustment(pos, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X |
+                                                      XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y |
+                                                      XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X |
+                                                      XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y);
+    bp->popup = xdg_surface_get_popup(bp->xdg_surface, nullptr, pos);
+    xdg_positioner_destroy(pos);
+    xdg_popup_add_listener(bp->popup, &battery_popup_listener, p);
+    zwlr_layer_surface_v1_get_popup(b->layer_surface, bp->popup);
+    xdg_popup_grab(bp->popup, p->seat, serial);
+    wl_surface_commit(bp->surface); // no buffer yet: attached on configure
+    schedule_redraw(p);             // light the icon
+}
+
+static int on_battery_notified(sd_bus_message *m, void *userdata,
+                               [[maybe_unused]] sd_bus_error *e) {
+    struct palkki *p = userdata;
+    uint32_t id;
+    if (!sd_bus_message_is_method_error(m, nullptr) && sd_bus_message_read(m, "u", &id) >= 0) {
+        p->battery_notification = id;
+    }
+    return 0;
+}
+
+/* The notification daemon stopped or started: a new one counts its ids from the start, so ours may
+ * become another app's notification. */
+static int on_notifications_owner_changed([[maybe_unused]] sd_bus_message *m, void *userdata,
+                                          [[maybe_unused]] sd_bus_error *e) {
+    struct palkki *p = userdata;
+    p->battery_notification = 0;
+    return 0;
+}
+
+/* Sends a notification, in place of the one with the id `replaces` (0: a new one), and plays the
+ * sound file (empty: none). palkki plays it itself: not every notification daemon can (dunst
+ * doesn't), and suppress-sound keeps those that do from adding theirs. */
+static void battery_notify(struct palkki *p, uint32_t replaces, const char *icon,
+                           const char *summary, const char *body, bool critical,
+                           const char *sound) {
+    if (p->cfg.battery_sounds && sound[0] != '\0') {
+        char *argv[] = {"pw-play", (char *)sound, nullptr};
+        spawn_detached(argv);
+    }
+    if (!p->tray_ok) {
+        return; // no session bus
+    }
+    // urgency 2 (critical) stays on screen until dismissed in most notification daemons
+    int r = sd_bus_call_method_async(
+        p->tray.bus, nullptr, "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications", "Notify", on_battery_notified, p, "susssasa{sv}i",
+        "palkki", replaces, icon, summary, body, 0, 2, "urgency", "y", critical ? 2 : 1,
+        "suppress-sound", "b", 1, -1);
+    if (r < 0) {
+        fprintf(stderr, "palkki: battery: can't send a notification: %s\n", strerror(-r));
+    }
+}
+
+/* The standard icon name for the charge; icon themes draw these at about 0, 10, 40, 70 and 100%. */
+static const char *battery_icon(int percent, bool charging) {
+    static const char *const names[][2] = {
+        {"battery-empty", "battery-empty-charging"},
+        {"battery-caution", "battery-caution-charging"},
+        {"battery-low", "battery-low-charging"},
+        {"battery-good", "battery-good-charging"},
+        {"battery-full", "battery-full-charging"},
+    };
+    int i = percent <= 5 ? 0 : percent <= 20 ? 1 : percent <= 55 ? 2 : percent <= 85 ? 3 : 4;
+    return names[i][charging];
+}
+
+/* Notifies when the charger is plugged in or out, and when the charge gets to `battery_warn_low`
+ * and `battery_warn_critical`: once each, until the charger is unplugged again. The warnings go by
+ * whether the battery drains, not by the charger: a weak one may not keep up. */
+static void battery_events_notify(struct palkki *p) {
+    const struct battery *b = &p->battery;
+    if (!battery_present(b) || (!b->on_battery_known && b->props.state == BATTERY_UNKNOWN)) {
+        return; // UPower restarting, say, or between two states: not plugged in or out
+    }
+    int percent = battery_percent(b);
+    bool plugged = battery_plugged(b);
+    // the first state seen, when palkki starts, isn't a change
+    bool changed = p->battery_power != BATTERY_POWER_UNKNOWN &&
+                   (p->battery_power == BATTERY_POWER_PLUGGED) != plugged;
+    p->battery_power = plugged ? BATTERY_POWER_PLUGGED : BATTERY_POWER_UNPLUGGED;
+    char body[64];
+    snprintf(body, sizeof(body), "Battery at %d%%", percent);
+    if (changed && plugged) {
+        p->battery_replugged = true;
+        // in place of the last one, if still on screen: it no longer holds. Any warning can wait:
+        // the battery may say it is discharging for a moment more.
+        battery_notify(p, p->battery_notification, battery_icon(percent, true), "Charger connected",
+                       body, false, p->cfg.battery_sound_plug);
+        return;
+    }
+    bool above = percent > p->cfg.battery_warn_low && percent > p->cfg.battery_warn_critical;
+    // unplugged: warned of again, unless UPower's "discharging" came first and that already was
+    if ((changed && p->battery_replugged) || (!battery_draining(b) && above)) {
+        p->battery_warned = BATTERY_WARN_NONE;
+    }
+    // a level of 0 turns that warning off
+    enum battery_warning warning = BATTERY_WARN_NONE;
+    if (!battery_draining(b)) {
+        // nothing to warn of
+    } else if (p->cfg.battery_warn_critical > 0 && percent <= p->cfg.battery_warn_critical) {
+        warning = BATTERY_WARN_CRITICAL;
+    } else if (p->cfg.battery_warn_low > 0 && percent <= p->cfg.battery_warn_low) {
+        warning = BATTERY_WARN_LOW;
+    }
+    if (warning <= p->battery_warned) {
+        if (changed) {
+            battery_notify(p, p->battery_notification, battery_icon(percent, false),
+                           "Charger disconnected", body, false, p->cfg.battery_sound_unplug);
+        }
+        return;
+    }
+    // unplugged with the battery already low: the warning says enough, not two at once
+    p->battery_warned = warning;
+    p->battery_replugged = false;
+    int min = battery_minutes(b);
+    if (min >= 60) {
+        snprintf(body, sizeof(body), "%d%%, %d h %d min left", percent, min / 60, min % 60);
+    } else if (min > 0) {
+        snprintf(body, sizeof(body), "%d%%, %d min left", percent, min);
+    } else {
+        snprintf(body, sizeof(body), "%d%% left", percent);
+    }
+    // each a new notification, except in place of a "Charger connected" that no longer holds
+    uint32_t replaces = changed ? p->battery_notification : 0;
+    if (warning == BATTERY_WARN_CRITICAL) {
+        battery_notify(p, replaces, "battery-empty", "Battery critically low", body, true,
+                       p->cfg.battery_sound_critical);
+    } else {
+        battery_notify(p, replaces, "battery-caution", "Battery low", body, false,
+                       p->cfg.battery_sound_low);
+    }
+}
+
+static void on_battery_changed(void *data) {
+    struct palkki *p = data;
+    battery_events_notify(p);
+    if (!battery_present(&p->battery)) {
+        battery_popup_close(p);
+    }
+    schedule_redraw(p);
+    update_hover(p); // the icon appearing moves the window buttons
+    battery_popup_draw(p);
+}
+
+static void battery_start(struct palkki *p) {
+    if (p->battery_ok || !p->cfg.battery) {
+        return;
+    }
+    p->battery_ok = battery_init(&p->battery, on_battery_changed, p);
+}
+
+static void battery_stop(struct palkki *p) {
+    if (!p->battery_ok) {
+        return;
+    }
+    battery_popup_close(p);
+    p->battery_dismissed = false;
+    battery_finish(&p->battery);
+    p->battery_ok = false;
+    p->battery_power = BATTERY_POWER_UNKNOWN; // what happens until it is on again isn't news
+    p->battery_warned = BATTERY_WARN_NONE;
+    p->battery_replugged = false;
+    schedule_redraw(p);
+    update_hover(p);
+}
+
 /* Left click on a pinned app's button when it has no windows: start it. */
 static void launcher_click(const char *app_id) {
     struct app_actions actions;
@@ -3384,7 +3803,8 @@ static void on_pointer_enter(void *data, [[maybe_unused]] struct wl_pointer *poi
     bool on_thumb = surface != nullptr && surface == p->thumb.surface;
     bool on_calendar = surface != nullptr && surface == p->calendar.surface;
     bool on_wifi = surface != nullptr && surface == p->wifi_panel.surface;
-    if (b == nullptr && k < 0 && !on_thumb && !on_calendar && !on_wifi) {
+    bool on_battery = surface != nullptr && surface == p->battery_popup.surface;
+    if (b == nullptr && k < 0 && !on_thumb && !on_calendar && !on_wifi && !on_battery) {
         return;
     }
     if (p->cursor_shape_device != nullptr) {
@@ -3405,6 +3825,9 @@ static void on_pointer_enter(void *data, [[maybe_unused]] struct wl_pointer *poi
     if (on_wifi) {
         wifi_panel_hover(p, p->pointer_x, p->pointer_y);
         return;
+    }
+    if (on_battery) {
+        return; // nothing to hover
     }
     if (on_thumb) {
         hover_changed(p);
@@ -3460,6 +3883,7 @@ static void dismissals_clear(struct palkki *p) {
     p->power_menu_dismissed = false;
     p->calendar_dismissed = false;
     p->wifi_dismissed = false;
+    p->battery_dismissed = false;
 }
 
 static void on_pointer_motion(void *data, [[maybe_unused]] struct wl_pointer *pointer,
@@ -3595,6 +4019,13 @@ static void on_pointer_button(void *data, [[maybe_unused]] struct wl_pointer *po
         }
         return;
     }
+    if (p->pointer_surface != nullptr && p->pointer_surface == p->battery_popup.surface) {
+        if (p->pointer_x < 0 || p->pointer_y < 0 || p->pointer_x >= BATTERY_POPUP_W ||
+            p->pointer_y >= BATTERY_POPUP_H) {
+            p->battery_popup.closing = true; // as for the calendar: popup_done follows
+        }
+        return;
+    }
     if (p->pointer_surface != nullptr && p->pointer_surface == p->thumb.surface) {
         if (button == BTN_LEFT && p->thumb.toplevel != nullptr) {
             toplevel_toggle(p, p->thumb.toplevel);
@@ -3633,6 +4064,20 @@ static void on_pointer_button(void *data, [[maybe_unused]] struct wl_pointer *po
                 wifi_panel_close(p);
             } else {
                 wifi_panel_open(p, b, serial);
+            }
+        }
+        return;
+    }
+    bool battery_dismissed = p->battery_dismissed;
+    p->battery_dismissed = false;
+    int32_t battery_x = battery_slot_x(p, (int32_t)b->width);
+    if (p->pointer_x >= battery_x && p->pointer_x < battery_x + battery_width(p)) {
+        // as the Wi-Fi icon
+        if ((button == BTN_LEFT || button == BTN_RIGHT) && !battery_dismissed) {
+            if (p->battery_popup.open) {
+                battery_popup_close(p);
+            } else {
+                battery_popup_open(p, b, serial);
             }
         }
         return;
@@ -4177,6 +4622,9 @@ static void bar_destroy(struct bar *b) {
     if (p->wifi_panel.bar == b) {
         wifi_panel_close(p);
     }
+    if (p->battery_popup.bar == b) {
+        battery_popup_close(p);
+    }
     if (p->menu_request.bar == b) {
         p->menu_request.bar = nullptr;
     }
@@ -4540,6 +4988,12 @@ static void on_config_changed(struct palkki *p) {
         wifi_stop(p);
     }
     wifi_panel_draw(p); // likewise, `wifi_transparency`
+    if (p->cfg.battery) {
+        battery_start(p);
+    } else {
+        battery_stop(p);
+    }
+    battery_popup_draw(p);
     if (p->thumb.surface != nullptr && p->thumb.capture.pixels != nullptr) {
         thumbnail_present(p); // likewise for the thumbnail
     }
@@ -4550,6 +5004,7 @@ static void on_config_changed(struct palkki *p) {
 static void cleanup(struct palkki *p) {
     tray_shutdown(p);
     wifi_stop(p);
+    battery_stop(p);
     calendar_close(p);
     thumbnail_hide(p);
     struct toplevel *t, *tmp;
@@ -4681,7 +5136,15 @@ int main(void) {
     }
 
     p.tray_ok = tray_init(&p.tray, TRAY_ICON_SIZE, &tray_listener, &p);
+    if (p.tray_ok) {
+        sd_bus_add_match_async(p.tray.bus, nullptr,
+                               "type='signal',sender='org.freedesktop.DBus',"
+                               "interface='org.freedesktop.DBus',member='NameOwnerChanged',"
+                               "arg0='org.freedesktop.Notifications'",
+                               on_notifications_owner_changed, nullptr, &p);
+    }
     wifi_start(&p);
+    battery_start(&p);
     p.repeat_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
 
     // the outputs' names and done events: each monitor the config picks gets its bar
@@ -4697,13 +5160,14 @@ int main(void) {
 
     // Own poll loop: wl_display_dispatch() retries poll() on EINTR, so signals would not wake it.
     int ret = PALKKI_OK;
-    struct pollfd fds[6] = {
+    struct pollfd fds[7] = {
         {.fd = wl_display_get_fd(p.display), .events = POLLIN},
         {.fd = p.clock_fd, .events = POLLIN}, // a negative fd is ignored by poll()
         {.fd = -1},                           // D-Bus (tray)
         {.fd = p.config_fd, .events = POLLIN},
         {.fd = -1}, // D-Bus (Wi-Fi), the system bus
         {.fd = p.repeat_fd, .events = POLLIN},
+        {.fd = -1}, // D-Bus (battery), the system bus
     };
     struct pollfd *pfd = &fds[0];
     while (p.running && !quit_requested) {
@@ -4712,6 +5176,9 @@ int main(void) {
         }
         if (p.wifi_ok && !wifi_dispatch(&p.wifi)) {
             wifi_stop(&p);
+        }
+        if (p.battery_ok && !battery_dispatch(&p.battery)) {
+            battery_stop(&p);
         }
         while (wl_display_prepare_read(p.display) != 0) {
             wl_display_dispatch_pending(p.display);
@@ -4734,7 +5201,16 @@ int main(void) {
                 timeout = t;
             }
         }
-        if (poll(fds, 6, timeout) == -1) {
+        fds[6].fd = -1;
+        if (p.battery_ok) {
+            fds[6].fd = battery_fd(&p.battery);
+            fds[6].events = battery_events(&p.battery);
+            int t = battery_timeout_ms(&p.battery);
+            if (t >= 0 && (timeout < 0 || t < timeout)) {
+                timeout = t;
+            }
+        }
+        if (poll(fds, 7, timeout) == -1) {
             wl_display_cancel_read(p.display);
             if (errno == EINTR) {
                 continue;

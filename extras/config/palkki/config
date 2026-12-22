@@ -43,6 +43,24 @@ thumbnails = on
 # passwords when NetworkManager needs one (it is NM's secret agent): on or off
 wifi = on
 
+# the battery icon left of the clock and low battery and charger notifications,
+# when there is a battery (needs UPower): on or off
+battery = on
+
+# the charge, in percent, of the low and the critical battery notification (0: never)
+battery_warn_low = 20
+battery_warn_critical = 5
+
+# the battery notifications' sounds: on or off
+battery_sounds = on
+
+# each one's sound file (ogg, wav, flac, ...), or none: low, critical, and when the charger is
+# plugged in or out. Unset, they come from the freedesktop and Ocean sound themes.
+# battery_sound_low = /usr/share/sounds/freedesktop/stereo/dialog-warning.oga
+# battery_sound_critical = /usr/share/sounds/freedesktop/stereo/dialog-warning.oga
+# battery_sound_plug = /usr/share/sounds/ocean/stereo/power-plug.oga
+# battery_sound_unplug = /usr/share/sounds/ocean/stereo/power-unplug.oga
+
 # the clock's calendar, the Wi-Fi panel, menus and the window thumbnail: translucent and
 # blurred like the bar (on), or opaque (off)
 calendar_transparency = on

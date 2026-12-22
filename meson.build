@@ -71,6 +71,7 @@ palkki = executable(
   'src/calendar.c',
   'src/util.c',
   'src/wifi.c',
+  'src/battery.c',
   protocol_srcs,
   dependencies: [wayland_client, freetype, fontconfig, sdbus, xkbcommon, libm, gdk_pixbuf],
   c_args: gdk_pixbuf.found() ? ['-DHAVE_GDK_PIXBUF'] : [],

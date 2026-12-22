@@ -748,3 +748,32 @@ void draw_refresh(struct canvas *c, int32_t x, int32_t y, int32_t size, float tu
         }
     }
 }
+
+/* Signed distance from p to a box of half size (hx, hy) centered on the origin, its corners
+ * rounded by r: negative inside. */
+static float sd_round_box(float px, float py, float hx, float hy, float r) {
+    float qx = fabsf(px) - hx + r, qy = fabsf(py) - hy + r;
+    float ox = fmaxf(qx, 0), oy = fmaxf(qy, 0);
+    return sqrtf(ox * ox + oy * oy) + fminf(fmaxf(qx, qy), 0) - r;
+}
+
+void draw_battery(struct canvas *c, int32_t x, int32_t y, int32_t w, int32_t h, int percent,
+                  uint32_t lit, uint32_t unlit) {
+    float hx = (float)w / 2, hy = (float)h / 2;
+    float cx = (float)x + hx, cy = (float)y + hy;
+    float r = 0.3f * (float)h;
+    percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
+    int32_t fill_end = x + (percent * w + 50) / 100;
+    for (int32_t row = y < 0 ? 0 : y; row < y + h && row < c->height; row++) {
+        uint32_t *line = c->pixels + (size_t)row * (size_t)c->width;
+        for (int32_t col = x < 0 ? 0 : x; col < x + w + BATTERY_NUB_W && col < c->width; col++) {
+            float px = (float)col + 0.5f, py = (float)row + 0.5f;
+            cover(&line[col], sd_round_box(px - cx, py - cy, hx, hy, r),
+                  col < fill_end ? lit : unlit);
+            // the nub: the right half of a rounded box, a pixel off the body
+            float nub = sd_round_box(px - (cx + hx + 1), py - cy, (float)BATTERY_NUB_W - 1,
+                                     0.2f * (float)h, 1);
+            cover(&line[col], fmaxf(nub, cx + hx + 1 - px), percent == 100 ? lit : unlit);
+        }
+    }
+}
