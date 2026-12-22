@@ -21,6 +21,8 @@ void config_defaults(struct palkki_config *cfg) {
         .battery = true,
         .battery_warn_low = 20,
         .battery_warn_critical = 5,
+        .battery_warn_high = 90,
+        .battery_notify_full = true,
         .battery_sounds = true,
         .menu_transparency = true,
         .menu_opacity = -1,
@@ -40,6 +42,10 @@ void config_defaults(struct palkki_config *cfg) {
              CONFIG_DEFAULT_WALLPAPER_COMMAND);
     snprintf(cfg->battery_sound_low, PATH_MAX, "%s", CONFIG_SOUND_LOW);
     snprintf(cfg->battery_sound_critical, PATH_MAX, "%s", CONFIG_SOUND_LOW);
+    const char *charged = access(CONFIG_SOUND_CHARGED, R_OK) == 0 ? CONFIG_SOUND_CHARGED
+                                                                  : CONFIG_SOUND_CHARGED_FALLBACK;
+    snprintf(cfg->battery_sound_high, PATH_MAX, "%s", charged);
+    snprintf(cfg->battery_sound_full, PATH_MAX, "%s", charged);
     snprintf(cfg->battery_sound_plug, PATH_MAX, "%s",
              access(CONFIG_SOUND_PLUG, R_OK) == 0 ? CONFIG_SOUND_PLUG : CONFIG_SOUND_PLUG_FALLBACK);
     snprintf(cfg->battery_sound_unplug, PATH_MAX, "%s",
@@ -286,6 +292,7 @@ static void load_file(struct palkki_config *cfg, const char *path, int depth, bo
         {"wifi_transparency", &cfg->wifi_transparency, "on", "off"},
         {"wifi", &cfg->wifi, "on", "off"},
         {"battery", &cfg->battery, "on", "off"},
+        {"battery_notify_full", &cfg->battery_notify_full, "on", "off"},
         {"battery_sounds", &cfg->battery_sounds, "on", "off"},
         {"menu_transparency", &cfg->menu_transparency, "on", "off"},
         {"thumbnail_transparency", &cfg->thumbnail_transparency, "on", "off"},
@@ -302,6 +309,7 @@ static void load_file(struct palkki_config *cfg, const char *path, int depth, bo
         {"menu_opacity", &cfg->menu_opacity},
         {"battery_warn_low", &cfg->battery_warn_low},
         {"battery_warn_critical", &cfg->battery_warn_critical},
+        {"battery_warn_high", &cfg->battery_warn_high},
     };
 
     // sound files, or none
@@ -311,6 +319,8 @@ static void load_file(struct palkki_config *cfg, const char *path, int depth, bo
     } sounds[] = {
         {"battery_sound_low", cfg->battery_sound_low},
         {"battery_sound_critical", cfg->battery_sound_critical},
+        {"battery_sound_high", cfg->battery_sound_high},
+        {"battery_sound_full", cfg->battery_sound_full},
         {"battery_sound_plug", cfg->battery_sound_plug},
         {"battery_sound_unplug", cfg->battery_sound_unplug},
     };

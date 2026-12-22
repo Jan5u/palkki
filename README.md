@@ -69,7 +69,7 @@ Dependencies:
 - the Hyprland headers (optional): to build the title bar plugin
 - UPower (optional, at run time): the battery icon
 - pw-play (PipeWire) and sound-theme-freedesktop (optional, at run time): the battery
-  notifications' sounds; with ocean-sound-theme, the charger's are its power-plug and power-unplug
+  notifications' sounds; with ocean-sound-theme, the charger's and the charged battery's come from it
 - meson, ninja, wayland-protocols, wayland-scanner (at build time)
 
 `protocol/*.xml` are vendored from wlr-protocols and hyprland-protocols.
@@ -152,9 +152,13 @@ layers.
 | `battery` | the battery icon, its popup and its notifications, `on` or `off` | `on` |
 | `battery_warn_low` | the charge, in percent, the low battery notification is sent at; `0`: never | `20` |
 | `battery_warn_critical` | the same for the critical one | `5` |
+| `battery_warn_high` | the charge to unplug the charger at, to keep the battery healthy; `0`: no notification | `90` |
+| `battery_notify_full` | a notification when the battery is fully charged, `on` or `off` | `on` |
 | `battery_sounds` | the battery notifications' sounds, `on` or `off` | `on` |
 | `battery_sound_low` | the sound file of the low battery notification, or `none` | freedesktop's `dialog-warning` |
 | `battery_sound_critical` | the critical one's | freedesktop's `dialog-warning` |
+| `battery_sound_high` | the one at `battery_warn_high` | Ocean's `battery-full`, else freedesktop's `complete` |
+| `battery_sound_full` | the one when fully charged | the same |
 | `battery_sound_plug` | the one for plugging in the charger | Ocean's `power-plug`, else freedesktop's |
 | `battery_sound_unplug` | the one for unplugging it | Ocean's `power-unplug`, else freedesktop's |
 | `wallpaper_command` | the shell command "Change wallpaper…" runs, see below; `none` removes the row | swaybg |
@@ -291,12 +295,14 @@ or until full, and how many watts it draws or charges at.
 
 On battery power, palkki sends a notification at 20% and a critical one at 5%
 (`battery_warn_low` and `battery_warn_critical`), each once until you plug in again, and one
-when you plug in or unplug the charger (unplugged with a low battery, only the warning). They
-need a notification daemon, such as dunst. Each plays a sound, changed with `battery_sound_low`,
-`battery_sound_critical`, `battery_sound_plug` and `battery_sound_unplug`: a file `pw-play` can
-play (ogg, wav, flac, ...), where `~/` is your home and a relative path starts at the config's
-directory. `battery_sounds = off` silences them all. `battery = off` removes the icon and the
-notifications.
+when you plug in or unplug the charger (unplugged with a low battery, only the warning).
+Charging to 90% (`battery_warn_high`) sends one too, as a battery kept full wears faster, and so
+does reaching full charge (`battery_notify_full`), each once until you unplug. They need a
+notification daemon, such as dunst. Each plays a sound, changed with `battery_sound_low`,
+`battery_sound_critical`, `battery_sound_high`, `battery_sound_full`, `battery_sound_plug` and
+`battery_sound_unplug`: a file `pw-play` can play (ogg, wav, flac, ...), where `~/` is your home
+and a relative path starts at the config's directory. `battery_sounds = off` silences them all.
+`battery = off` removes the icon and the notifications.
 
 ### Clock and calendar
 

@@ -445,6 +445,10 @@ struct palkki {
     struct battery_popup battery_popup;
     // the warning last sent since the charger was unplugged
     enum battery_warning battery_warned;
+    bool battery_high_sent;  // `battery_warn_high`'s, since the charger was plugged in
+    bool battery_high_below; // the charge was seen under that level since then
+    bool battery_full_sent;  // likewise for a full battery
+    bool battery_full_below;
     bool battery_replugged;                  // the charger was plugged in after that warning
     uint32_t battery_notification;           // the last one's id
     enum battery_power battery_power;        // when last seen
@@ -3578,6 +3582,52 @@ static const char *battery_icon(int percent, bool charging) {
     return names[i][charging];
 }
 
+/* Notifies when the battery is fully charged, once until the charger is unplugged. Not when it
+ * already was when palkki started or the charger was plugged in: it has to be seen under 100%
+ * first, as one plugged in full can say it is charging for a moment. */
+static void battery_full_notify(struct palkki *p, int percent) {
+    const struct battery *b = &p->battery;
+    // 100% is rounded, so while it still charges it isn't full; some never say "full", though
+    bool full = b->props.state == BATTERY_FULL ||
+                (percent == 100 && b->props.state != BATTERY_CHARGING && !battery_draining(b));
+    if (!full) {
+        p->battery_full_below = p->battery_full_below || percent < 100;
+        return;
+    }
+    if (p->battery_full_sent || !p->battery_full_below) {
+        return;
+    }
+    p->battery_full_sent = true; // even when off: turning it on later isn't news
+    if (!p->cfg.battery_notify_full) {
+        return;
+    }
+    p->battery_high_sent = true; // full after charging in sleep: this one says enough
+    battery_notify(p, p->battery_notification, battery_icon(percent, true), "Battery fully charged",
+                   "You can unplug the charger", false, p->cfg.battery_sound_full);
+}
+
+/* Notifies when the battery has charged to `battery_warn_high`, once until the charger is
+ * unplugged: a battery kept full wears faster. Already full when palkki starts or the charger is
+ * plugged in, nothing is charging and nothing is sent; full after charging in sleep, it is. */
+static void battery_high_notify(struct palkki *p, int percent) {
+    const struct battery *b = &p->battery;
+    int level = p->cfg.battery_warn_high;
+    if (level == 0 || percent < level) {
+        p->battery_high_below = true;
+        return;
+    }
+    if (p->battery_high_sent || battery_draining(b) ||
+        (b->props.state != BATTERY_CHARGING && !p->battery_high_below)) {
+        return;
+    }
+    p->battery_high_sent = true;
+    char summary[64];
+    snprintf(summary, sizeof(summary), "Battery charged to %d%%", percent);
+    battery_notify(p, 0, battery_icon(percent, true), summary,
+                   "Unplug the charger to keep the battery healthy", false,
+                   p->cfg.battery_sound_high);
+}
+
 /* Notifies when the charger is plugged in or out, and when the charge gets to `battery_warn_low`
  * and `battery_warn_critical`: once each, until the charger is unplugged again. The warnings go by
  * whether the battery drains, not by the charger: a weak one may not keep up. */
@@ -3596,11 +3646,23 @@ static void battery_events_notify(struct palkki *p) {
     snprintf(body, sizeof(body), "Battery at %d%%", percent);
     if (changed && plugged) {
         p->battery_replugged = true;
+        // seen now, as the next update may be after a sleep, with the battery full
+        p->battery_high_below = percent < p->cfg.battery_warn_high;
+        p->battery_full_below = percent < 100;
         // in place of the last one, if still on screen: it no longer holds. Any warning can wait:
         // the battery may say it is discharging for a moment more.
         battery_notify(p, p->battery_notification, battery_icon(percent, true), "Charger connected",
                        body, false, p->cfg.battery_sound_plug);
         return;
+    }
+    if (plugged) {
+        battery_full_notify(p, percent); // first: it can make the other one needless
+        battery_high_notify(p, percent);
+    } else {
+        p->battery_high_sent = false;
+        p->battery_high_below = false;
+        p->battery_full_sent = false;
+        p->battery_full_below = false;
     }
     bool above = percent > p->cfg.battery_warn_low && percent > p->cfg.battery_warn_critical;
     // unplugged: warned of again, unless UPower's "discharging" came first and that already was
@@ -3673,6 +3735,10 @@ static void battery_stop(struct palkki *p) {
     p->battery_ok = false;
     p->battery_power = BATTERY_POWER_UNKNOWN; // what happens until it is on again isn't news
     p->battery_warned = BATTERY_WARN_NONE;
+    p->battery_high_sent = false;
+    p->battery_high_below = false;
+    p->battery_full_sent = false;
+    p->battery_full_below = false;
     p->battery_replugged = false;
     schedule_redraw(p);
     update_hover(p);

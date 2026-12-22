@@ -8,20 +8,22 @@
  * `key = value` lines, `#` starts a comment. Colors are #rrggbb (`background` may be #rrggbbaa);
  * `monitors` is `all` or output names separated by spaces or commas; `windows` is `all` (default)
  * or `monitor`; `thumbnails`, `blur`, `calendar_transparency`, `menu_transparency`,
- * `thumbnail_transparency`, `wifi`, `wifi_transparency`, `battery` and `battery_sounds` are
- * `on` (default) or `off`; `battery_sound_low`, `battery_sound_critical`, `battery_sound_plug`
- * and `battery_sound_unplug` are sound files (paths as `include`'s) or `none`;
- * `corner_radius` (pixels), `battery_warn_low`, `battery_warn_critical` and
- * `menu_opacity` (percent) are whole numbers from 0 to 100. `wallpaper_command` is a shell command, the rest of the line, that gets the chosen
- * image as "$1" (`none`: no "Change wallpaper…" row). `matugen = on` (default off) reads the
- * matugen colour file `colors` beside the config before the config's own lines, wherever in the
- * config the switch stands, and runs CONFIG_MATUGEN_COMMAND after wallpaper_command; it counts
- * only in the config itself, not in an included file. `include = path` reads another file
- * in place of the line (`~/` is home, a relative path is relative to the including file), so a
- * generated colour file (matugen) can sit beside hand-written settings; later lines win. The
- * `titlebar_*` colors belong to the palkki-titlebars Hyprland plugin, which reads this file too;
- * here they are only checked. Unknown keys and bad values are reported on stderr and leave the
- * default in place. A missing file means all defaults.
+ * `thumbnail_transparency`, `wifi`, `wifi_transparency`, `battery`, `battery_notify_full`
+ * and `battery_sounds` are `on` (default) or `off`; `battery_sound_low`, `battery_sound_critical`,
+ * `battery_sound_high`, `battery_sound_full`, `battery_sound_plug` and `battery_sound_unplug` are
+ * sound files (paths as `include`'s) or `none`;
+ * `corner_radius` (pixels), `battery_warn_low`, `battery_warn_critical`,
+ * `battery_warn_high` and `menu_opacity` (percent) are whole numbers from 0 to 100.
+ * `wallpaper_command` is a shell command, the rest of the line, that gets the chosen image as "$1"
+ * (`none`: no "Change wallpaper…" row). `matugen = on` (default off) reads the matugen colour file
+ * `colors` beside the config before the config's own lines, wherever in the config the switch
+ * stands, and runs CONFIG_MATUGEN_COMMAND after wallpaper_command; it counts only in the config
+ * itself, not in an included file. `include = path` reads another file in place of the line (`~/`
+ * is home, a relative path is relative to the including file), so a generated colour file (matugen)
+ * can sit beside hand-written settings; later lines win. The `titlebar_*` colors belong to the
+ * palkki-titlebars Hyprland plugin, which reads this file too; here they are only checked. Unknown
+ * keys and bad values are reported on stderr and leave the default in place. A missing file means
+ * all defaults.
  */
 
 constexpr int CONFIG_MAX_MONITORS = 16;
@@ -39,9 +41,12 @@ constexpr char CONFIG_DEFAULT_WALLPAPER_COMMAND[] =
  * of the image's colours to use unless --prefer picks one; saturation follows the wallpaper best. */
 constexpr char CONFIG_MATUGEN_COMMAND[] = "matugen image \"$1\" --prefer saturation >/dev/null";
 
-/* The battery notifications' default sounds, from sound-theme-freedesktop; the charger's are from
- * ocean-sound-theme when that is installed. */
+/* The battery notifications' default sounds, from sound-theme-freedesktop; the charger's and those
+ * of a charged battery (high and full) are from ocean-sound-theme when that is installed. */
 constexpr char CONFIG_SOUND_LOW[] = "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga";
+constexpr char CONFIG_SOUND_CHARGED[] = "/usr/share/sounds/ocean/stereo/battery-full.oga";
+constexpr char CONFIG_SOUND_CHARGED_FALLBACK[] =
+    "/usr/share/sounds/freedesktop/stereo/complete.oga";
 constexpr char CONFIG_SOUND_PLUG[] = "/usr/share/sounds/ocean/stereo/power-plug.oga";
 constexpr char CONFIG_SOUND_PLUG_FALLBACK[] =
     "/usr/share/sounds/freedesktop/stereo/power-plug.oga";
@@ -78,12 +83,19 @@ struct palkki_config {
     // default 20; `battery_warn_critical`, default 5); 0: not sent
     int battery_warn_low;
     int battery_warn_critical;
+    // while charging, the charge to unplug at to spare the battery (`battery_warn_high`, default
+    // 90); 0: not sent
+    int battery_warn_high;
+    // a notification when the battery is fully charged (`battery_notify_full = on`, the default)
+    bool battery_notify_full;
     // those notifications play a sound (`battery_sounds = on`, the default)
     bool battery_sounds;
-    // the sound file of each: low, critical and when the charger is plugged in or out; empty (`none`)
-    // for a silent one
+    // the sound file of each: low, critical, high, full and when the charger is plugged in or out;
+    // empty (`none`) for a silent one
     char battery_sound_low[PATH_MAX];
     char battery_sound_critical[PATH_MAX];
+    char battery_sound_high[PATH_MAX];
+    char battery_sound_full[PATH_MAX];
     char battery_sound_plug[PATH_MAX];
     char battery_sound_unplug[PATH_MAX];
     // menus, the battery popup and the window thumbnail likewise (`menu_transparency`,
