@@ -9,13 +9,15 @@ the code.
 palkki is two programs in one meson project:
 
 - `src/`: **palkki**, the taskbar. C23, single-threaded `poll` loop over Wayland, sd-bus,
-  inotify and timerfd.
+  libpipewire, inotify and timerfd.
   - `main.c`: Wayland globals, bars (one layer surface per `wl_output`), window list, input,
     menus, thumbnail, calendar popup, Wi-Fi panel, drawing. Most changes land here.
   - `render.c`: software rendering into wl_shm buffers, freetype/fontconfig text with fallbacks.
   - `tray.c`: StatusNotifierWatcher/host and dbusmenu. `portal.c`: the portal's FileChooser.
   - `wifi.c`: NetworkManager on the system bus, and palkki as NM's secret agent. Its icon,
     panel and the keyboard input for the password field are in `main.c`.
+  - `audio.c`: PipeWire (libpipewire, its `pw_loop` polled from main's loop): devices, apps,
+    volumes, defaults. Its icon is in `main.c`.
   - `config.c`: config parsing, `include`, the `matugen` switch. `icons.c`, `apps.c`: icon
     theme and .desktop lookup. `pins.c`: pinned apps. `calendar.c`: month grid math.
     `util.c`: paths, string lists, state files.
@@ -148,6 +150,21 @@ session down. Use a nested Hyprland.
 - NM's D-Bus policy refuses SecretAgent calls from anyone but NM (and palkki checks the sender
   too), so a password request can't be faked with `busctl`. Test the password field by joining a
   network, with the user's OK.
+
+### Audio
+
+- palkki talks to the user's real PipeWire, nested session or not. Test against a private one:
+  start `pipewire`, then `wireplumber -p policy` (no hardware access), with
+  `PIPEWIRE_RUNTIME_DIR` and `XDG_STATE_HOME` set to scratch directories, and run the test palkki
+  and `wpctl` with the same two set. Check `wpctl status` before changing anything.
+- Make devices with `pw-cli create-node adapter "{ factory.name=support.null-audio-sink
+  node.name=a media.class=Audio/Sink object.linger=true audio.position=[ FL FR ] }"`, and an app
+  with `pw-cat -p --raw /dev/zero`.
+- Those have no sound card, so they don't cover volumes set through a card's `Route`. That takes
+  the real PipeWire: ask first, and put the volume back.
+- A Hyprland nested in a window can be driven without uinput, off the user's screen: move its
+  window to an unused workspace, `hyprctl output create headless` in it, and send input to that
+  output with a small `zwlr_virtual_pointer_v1` client.
 
 ### Safety
 

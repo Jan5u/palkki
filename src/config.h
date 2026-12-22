@@ -8,18 +8,18 @@
  * `key = value` lines, `#` starts a comment. Colors are #rrggbb (`background` may be #rrggbbaa);
  * `monitors` is `all` or output names separated by spaces or commas; `windows` is `all` (default)
  * or `monitor`; `thumbnails`, `blur`, `calendar_transparency`, `menu_transparency`,
- * `thumbnail_transparency`, `wifi` and `wifi_transparency` are `on` (default) or `off`;
+ * `thumbnail_transparency`, `wifi`, `wifi_transparency` and `audio` are `on` (default) or `off`;
  * `corner_radius` (pixels) and
- * `menu_opacity` (percent) are whole numbers from 0 to 100. `wallpaper_command` is a shell command, the rest of the line, that gets the chosen
- * image as "$1" (`none`: no "Change wallpaper…" row). `matugen = on` (default off) reads the
- * matugen colour file `colors` beside the config before the config's own lines, wherever in the
- * config the switch stands, and runs CONFIG_MATUGEN_COMMAND after wallpaper_command; it counts
- * only in the config itself, not in an included file. `include = path` reads another file
- * in place of the line (`~/` is home, a relative path is relative to the including file), so a
- * generated colour file (matugen) can sit beside hand-written settings; later lines win. The
- * `titlebar_*` colors belong to the palkki-titlebars Hyprland plugin, which reads this file too;
- * here they are only checked. Unknown keys and bad values are reported on stderr and leave the
- * default in place. A missing file means all defaults.
+ * `menu_opacity` (percent) are whole numbers from 0 to 100. `wallpaper_command` is a shell command,
+ * the rest of the line, that gets the chosen image as "$1" (`none`: no "Change wallpaper…" row).
+ * `matugen = on` (default off) reads the matugen colour file `colors` beside the config before the
+ * config's own lines, wherever in the config the switch stands, and runs CONFIG_MATUGEN_COMMAND
+ * after wallpaper_command; it counts only in the config itself, not in an included file. `include =
+ * path` reads another file in place of the line (`~/` is home, a relative path is relative to the
+ * including file), so a generated colour file (matugen) can sit beside hand-written settings; later
+ * lines win. The `titlebar_*` colors belong to the palkki-titlebars Hyprland plugin, which reads
+ * this file too; here they are only checked. Unknown keys and bad values are reported on stderr and
+ * leave the default in place. A missing file means all defaults.
  */
 
 constexpr int CONFIG_MAX_MONITORS = 16;
@@ -59,6 +59,9 @@ struct palkki_config {
     // the Wi-Fi icon and panel, and palkki as NetworkManager's secret agent (`wifi = on`, the
     // default); off drops the system bus connection
     bool wifi;
+    // the speaker icon, its panel and scrolling it (`audio = on`, the default); off drops the
+    // PipeWire connection
+    bool audio;
     // menus and the window thumbnail likewise (`menu_transparency`, `thumbnail_transparency`)
     bool menu_transparency;
     // translucent menus' opacity in percent (`menu_opacity`); -1: background's own alpha

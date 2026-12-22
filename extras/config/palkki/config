@@ -43,6 +43,9 @@ thumbnails = on
 # passwords when NetworkManager needs one (it is NM's secret agent): on or off
 wifi = on
 
+# the speaker icon left of it (PipeWire): on or off
+audio = on
+
 # the clock's calendar, the Wi-Fi panel, menus and the window thumbnail: translucent and
 # blurred like the bar (on), or opaque (off)
 calendar_transparency = on

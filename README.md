@@ -11,6 +11,7 @@ to windows that don't draw their own and adds minimize, maximize and window snap
 - **System tray** (StatusNotifierItem + dbusmenu).
 - **Wi-Fi** icon and panel (NetworkManager): pick, join and forget networks, and type Wi-Fi
   passwords in the panel; palkki is NetworkManager's secret agent, so no nm-applet is needed.
+- **Volume** (PipeWire): a speaker icon to scroll on and mute.
 - **Clock** with a month calendar.
 - **Bar menu** with "Change wallpaper…" and Power (sleep, restart, shut down).
 - **One process, a bar on every monitor** (or the ones you pick).
@@ -61,7 +62,7 @@ clangd picks up `build/compile_commands.json`.
 Dependencies:
 
 - wayland-client, freetype2, fontconfig, libsystemd (sd-bus, for the tray, the portal and
-  NetworkManager), libxkbcommon (typing in the Wi-Fi password field)
+  NetworkManager), libxkbcommon (typing in the Wi-Fi password field), libpipewire (audio)
 - gdk-pixbuf2 (optional): tray icons given by theme name (PNG, and SVG through librsvg's
   loader). Without it, only icons that apps send as pixels show.
 - the Hyprland headers (optional): to build the title bar plugin
@@ -144,6 +145,7 @@ layers.
 | `windows` | `all`: every bar lists every window; `monitor`: only the windows on that bar's monitor | `all` |
 | `thumbnails` | the live preview shown when hovering a window button, `on` or `off` | `on` |
 | `wifi` | the Wi-Fi icon and panel, and palkki as NetworkManager's secret agent, `on` or `off` | `on` |
+| `audio` | the speaker icon, `on` or `off` | `on` |
 | `wallpaper_command` | the shell command "Change wallpaper…" runs, see below; `none` removes the row | swaybg |
 | `matugen` | `on` or `off`, see [Matugen](#matugen) | `off` |
 | `include` | reads another file's settings in place of this line | |
@@ -266,6 +268,15 @@ also running, either may ask.
 
 The switch goes through polkit: NetworkManager allows it without a password in a local session,
 otherwise hyprpolkitagent asks. `wifi = off` removes the icon and palkki's agent.
+
+### Audio
+
+With PipeWire and WirePlumber running and an output device, a speaker left of the Wi-Fi icon shows
+the default output's volume, with a cross when it is muted. Scroll on it to change the volume, 5%
+a notch, and right click it to mute or unmute; turning the volume up unmutes too. palkki stops at
+100%: a volume something else set higher is left alone until you turn it down. A sound card's
+volume is set on the card itself, and WirePlumber remembers it for each port (headphones,
+speakers). `audio = off` removes the icon.
 
 ### Clock and calendar
 

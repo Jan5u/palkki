@@ -19,6 +19,7 @@
 #include <xkbcommon/xkbcommon.h>
 
 #include "apps.h"
+#include "audio.h"
 #include "calendar.h"
 #include "config.h"
 #include "cursor-shape-v1-client-protocol.h"
@@ -100,6 +101,10 @@ constexpr int WIFI_VISIBLE_ROWS = 8;      // the list scrolls past this many row
 constexpr double WIFI_SPIN_PERIOD = 1.0; // seconds per turn of the rescan icon while scanning
 constexpr double WIFI_SPIN_MAX = 15;     // stop spinning even if NM never reports the scan done
 constexpr size_t WIFI_PASSWORD_MAX = 256; // bytes; WPA allows 63 characters
+constexpr int32_t AUDIO_SLOT_W = TRAY_SLOT_W; // the speaker's cell, left of the Wi-Fi icon
+constexpr int AUDIO_STEP = 5;                 // percent points per wheel notch
+constexpr double AUDIO_SCROLL_STEP = 3; // touchpad: wl_pointer.axis units per percent point (15
+                                        // are a wheel notch's worth)
 constexpr int KEY_REPEAT_MAX = 8; // repeats acted on per timer wakeup, if palkki fell behind
 
 constexpr int32_t THUMB_MAX_W = 320; // captured window is scaled down to fit this box
@@ -407,6 +412,10 @@ struct palkki {
     bool wifi_ok;            // wifi is initialized (`wifi = on` and a system bus)
     struct wifi_panel wifi_panel;
     bool wifi_dismissed;                     // likewise, the Wi-Fi panel
+    struct audio audio;                      // PipeWire
+    bool audio_ok;                           // audio is initialized (`audio = on`)
+    bool audio_shown;                        // the icon was there when last looked at
+    double audio_scroll;                     // touchpad motion not yet turned into volume
     struct pins pins;                        // apps pinned to the bar, leftmost first
     struct portal_chooser wallpaper_chooser; // "Change wallpaper…"'s file dialog, while open
     struct {
@@ -564,9 +573,19 @@ static int32_t wifi_slot_x(struct palkki *p, int32_t bar_width) {
     return bar_width - p->clock_width - wifi_width(p);
 }
 
-/* Window buttons fill [0, task_area_width) of the bar; tray, Wi-Fi and clock take the rest. */
+/* The speaker is left of the Wi-Fi icon, when there is an output device. */
+static int32_t audio_width(struct palkki *p) {
+    return p->audio_ok && audio_default(&p->audio, AUDIO_OUTPUT) != nullptr ? AUDIO_SLOT_W : 0;
+}
+
+static int32_t audio_slot_x(struct palkki *p, int32_t bar_width) {
+    return wifi_slot_x(p, bar_width) - audio_width(p);
+}
+
+/* Window buttons fill [0, task_area_width) of the bar; tray, audio, Wi-Fi and clock take the
+ * rest. */
 static int32_t task_area_width(struct palkki *p, int32_t bar_width) {
-    return bar_width - tray_width(p) - wifi_width(p) - p->clock_width;
+    return audio_slot_x(p, bar_width) - tray_width(p);
 }
 
 /* The tray item whose cell is under x on bar b, and that cell's left edge. */
@@ -960,6 +979,7 @@ static void draw_tray(struct palkki *p, struct canvas *c) {
 }
 
 static void draw_wifi(struct palkki *p, struct bar *b, struct canvas *c);
+static void draw_audio(struct palkki *p, struct canvas *c);
 
 static void draw(struct bar *b, struct canvas *c) {
     struct palkki *p = b->p;
@@ -969,6 +989,7 @@ static void draw(struct bar *b, struct canvas *c) {
     }
     draw_toplevels(p, b, c);
     draw_tray(p, c);
+    draw_audio(p, c);
     draw_wifi(p, b, c);
     draw_clock(p, c);
 }
@@ -3259,6 +3280,77 @@ static void wifi_stop(struct palkki *p) {
     update_hover(p);
 }
 
+/* ---------- audio ---------- */
+
+/* How many of the speaker's three waves are lit. */
+static int audio_level(int percent) {
+    return percent <= 0 ? 0 : percent <= 33 ? 1 : percent <= 66 ? 2 : 3;
+}
+
+static void draw_audio(struct palkki *p, struct canvas *c) {
+    if (audio_width(p) == 0) {
+        return;
+    }
+    const struct audio_node *n = audio_default(&p->audio, AUDIO_OUTPUT);
+    int32_t x = audio_slot_x(p, c->width);
+    int32_t y = 1 + PAD;
+    int32_t h = c->height - y - PAD;
+    draw_speaker(c, x + (AUDIO_SLOT_W - TRAY_ICON_SIZE) / 2, y + (h - TRAY_ICON_SIZE) / 2,
+                 TRAY_ICON_SIZE, audio_level(audio_percent(n)), n->mute, p->cfg.text,
+                 wifi_unlit(p));
+}
+
+static bool on_audio_slot(struct palkki *p, const struct bar *b) {
+    int32_t x = audio_slot_x(p, (int32_t)b->width);
+    return p->pointer_x >= x && p->pointer_x < x + audio_width(p);
+}
+
+/* This wl_pointer frame's scrolling, as percent points of volume: up is louder. */
+static int audio_scroll_percent(struct palkki *p) {
+    if (p->axis_discrete != 0) {
+        return -p->axis_discrete * AUDIO_STEP;
+    }
+    if ((p->axis_value > 0) != (p->audio_scroll > 0)) {
+        p->audio_scroll = 0; // turned around: start over
+    }
+    p->audio_scroll += p->axis_value;
+    int percent = (int)(p->audio_scroll / AUDIO_SCROLL_STEP);
+    p->audio_scroll -= percent * AUDIO_SCROLL_STEP;
+    return -percent;
+}
+
+static void on_audio_changed(void *data) {
+    struct palkki *p = data;
+    schedule_redraw(p);
+    bool shown = audio_width(p) > 0;
+    if (shown != p->audio_shown) {
+        p->audio_shown = shown;
+        update_hover(p); // the window buttons moved
+    }
+}
+
+static void on_audio_level([[maybe_unused]] void *data, [[maybe_unused]] enum audio_kind kind) {}
+
+static const struct audio_listener audio_listener = {
+    .changed = on_audio_changed,
+    .level = on_audio_level,
+};
+
+static void audio_start(struct palkki *p) {
+    if (!p->audio_ok && p->cfg.audio) {
+        p->audio_ok = audio_init(&p->audio, &audio_listener, p);
+    }
+}
+
+static void audio_stop(struct palkki *p) {
+    if (!p->audio_ok) {
+        return;
+    }
+    audio_finish(&p->audio);
+    p->audio_ok = false;
+    on_audio_changed(p);
+}
+
 /* Left click on a pinned app's button when it has no windows: start it. */
 static void launcher_click(const char *app_id) {
     struct app_actions actions;
@@ -3637,6 +3729,13 @@ static void on_pointer_button(void *data, [[maybe_unused]] struct wl_pointer *po
         }
         return;
     }
+    if (on_audio_slot(p, b)) {
+        const struct audio_node *n = audio_default(&p->audio, AUDIO_OUTPUT);
+        if (button == BTN_RIGHT) {
+            audio_set_mute(&p->audio, n->id, !n->mute);
+        }
+        return;
+    }
     int32_t x, w;
     struct slot slot;
     bool power_dismissed = p->power_menu_dismissed;
@@ -3723,6 +3822,14 @@ static void on_pointer_frame(void *data, [[maybe_unused]] struct wl_pointer *poi
             wifi_panel_scroll(p, p->axis_discrete * WIFI_ROW_H);
         } else if (p->axis_value != 0) {
             wifi_panel_scroll(p, p->axis_value);
+        }
+    }
+    // over the speaker on a bar it changes the volume
+    if ((p->axis_discrete != 0 || p->axis_value != 0) && p->pointer_bar != nullptr &&
+        p->pointer_surface == p->pointer_bar->surface && on_audio_slot(p, p->pointer_bar)) {
+        int percent = audio_scroll_percent(p);
+        if (percent != 0) {
+            audio_step(&p->audio, audio_default(&p->audio, AUDIO_OUTPUT)->id, percent);
         }
     }
     p->axis_value = 0;
@@ -4540,6 +4647,11 @@ static void on_config_changed(struct palkki *p) {
         wifi_stop(p);
     }
     wifi_panel_draw(p); // likewise, `wifi_transparency`
+    if (p->cfg.audio) {
+        audio_start(p);
+    } else {
+        audio_stop(p);
+    }
     if (p->thumb.surface != nullptr && p->thumb.capture.pixels != nullptr) {
         thumbnail_present(p); // likewise for the thumbnail
     }
@@ -4550,6 +4662,7 @@ static void on_config_changed(struct palkki *p) {
 static void cleanup(struct palkki *p) {
     tray_shutdown(p);
     wifi_stop(p);
+    audio_stop(p);
     calendar_close(p);
     thumbnail_hide(p);
     struct toplevel *t, *tmp;
@@ -4682,6 +4795,7 @@ int main(void) {
 
     p.tray_ok = tray_init(&p.tray, TRAY_ICON_SIZE, &tray_listener, &p);
     wifi_start(&p);
+    audio_start(&p);
     p.repeat_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
 
     // the outputs' names and done events: each monitor the config picks gets its bar
@@ -4697,13 +4811,14 @@ int main(void) {
 
     // Own poll loop: wl_display_dispatch() retries poll() on EINTR, so signals would not wake it.
     int ret = PALKKI_OK;
-    struct pollfd fds[6] = {
+    struct pollfd fds[7] = {
         {.fd = wl_display_get_fd(p.display), .events = POLLIN},
         {.fd = p.clock_fd, .events = POLLIN}, // a negative fd is ignored by poll()
         {.fd = -1},                           // D-Bus (tray)
         {.fd = p.config_fd, .events = POLLIN},
         {.fd = -1}, // D-Bus (Wi-Fi), the system bus
         {.fd = p.repeat_fd, .events = POLLIN},
+        {.fd = -1, .events = POLLIN}, // PipeWire
     };
     struct pollfd *pfd = &fds[0];
     while (p.running && !quit_requested) {
@@ -4712,6 +4827,9 @@ int main(void) {
         }
         if (p.wifi_ok && !wifi_dispatch(&p.wifi)) {
             wifi_stop(&p);
+        }
+        if (p.audio_ok) {
+            audio_dispatch(&p.audio);
         }
         while (wl_display_prepare_read(p.display) != 0) {
             wl_display_dispatch_pending(p.display);
@@ -4734,7 +4852,8 @@ int main(void) {
                 timeout = t;
             }
         }
-        if (poll(fds, 6, timeout) == -1) {
+        fds[6].fd = p.audio_ok ? audio_fd(&p.audio) : -1;
+        if (poll(fds, 7, timeout) == -1) {
             wl_display_cancel_read(p.display);
             if (errno == EINTR) {
                 continue;

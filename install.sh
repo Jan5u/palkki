@@ -65,9 +65,10 @@ declare -A arch_pkg=(
     [wayland-protocols]=wayland-protocols [freetype2]=freetype2 [fontconfig]=fontconfig
     [libsystemd]=systemd-libs [gdk-pixbuf-2.0]=gdk-pixbuf2 [hyprland]=hyprland
     [pixman-1]=pixman [pangocairo]=pango [libdrm]=libdrm [libinput]=libinput
-    [xkbcommon]=libxkbcommon
+    [xkbcommon]=libxkbcommon [libpipewire-0.3]=libpipewire
 )
-bar_modules=(wayland-client wayland-scanner wayland-protocols freetype2 fontconfig libsystemd xkbcommon)
+bar_modules=(wayland-client wayland-scanner wayland-protocols freetype2 fontconfig libsystemd xkbcommon
+             libpipewire-0.3)
 plugin_modules=(hyprland pixman-1 pangocairo libdrm libinput wayland-server xkbcommon)
 
 missing_tools=()
