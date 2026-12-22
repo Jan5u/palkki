@@ -104,6 +104,9 @@ constexpr size_t WIFI_PASSWORD_MAX = 256; // bytes; WPA allows 63 characters
 
 constexpr int32_t BATTERY_H = 12;       // the icon's body; its width fits "100" (battery_body_w)
 constexpr int32_t BATTERY_TEXT_PAD = 2; // left and right of the number in it
+// the notifications' icon: about twice the size they show it at, so it is sharp on scaled outputs
+constexpr int32_t BATTERY_NOTIFY_W = 80;
+constexpr int32_t BATTERY_NOTIFY_H = 44;
 constexpr int32_t BATTERY_PAD = 4;      // left and right of the icon in its cell
 constexpr uint32_t BATTERY_LOW_COLOR = 0xf38ba8; // titlebar_close's default
 constexpr int32_t BATTERY_POPUP_PAD = 12;
@@ -611,7 +614,7 @@ static int32_t battery_body_w(struct palkki *p) {
 /* The battery icon sits left of the clock, when there is a battery. */
 static int32_t battery_width(struct palkki *p) {
     return p->battery_ok && battery_present(&p->battery)
-               ? battery_body_w(p) + BATTERY_NUB_W + 2 * BATTERY_PAD
+               ? battery_body_w(p) + battery_nub_w(BATTERY_H) + 2 * BATTERY_PAD
                : 0;
 }
 
@@ -3336,6 +3339,20 @@ static void wifi_stop(struct palkki *p) {
 /* The battery icon left of the clock, its charge as a number inside it, and a popup with the
  * state, time left and power draw: an xdg_popup of the bar, like the calendar. */
 
+/* The battery filled to its percentage, as the bar and the notifications show it; `low` is red. */
+static void draw_battery_level(struct palkki *p, struct canvas *c, int32_t x, int32_t y, int32_t w,
+                               int32_t h, bool low) {
+    uint32_t lit = p->cfg.text | 0xff000000;
+    if (low) {
+        lit = BATTERY_LOW_COLOR | 0xff000000;
+    } else if (battery_plugged(&p->battery)) {
+        lit = p->cfg.accent | 0xff000000;
+    }
+    // light enough that the dark number or symbol reads on it too, not only on the fill
+    uint32_t unlit = (lit & 0xffffff) | 0x98000000;
+    draw_battery(c, x, y, w, h, battery_percent(&p->battery), lit, unlit);
+}
+
 static void draw_battery_slot(struct palkki *p, struct bar *b, struct canvas *c) {
     int32_t slot_w = battery_width(p);
     if (slot_w == 0) {
@@ -3347,20 +3364,13 @@ static void draw_battery_slot(struct palkki *p, struct bar *b, struct canvas *c)
     if (p->battery_popup.open && p->battery_popup.bar == b) {
         fill_rounded_rect(c, x, y, slot_w, h, 4, p->cfg.button_active);
     }
-    uint32_t lit = p->cfg.text | 0xff000000;
-    if (battery_plugged(&p->battery)) {
-        lit = p->cfg.accent | 0xff000000;
-    } else if (battery_low(&p->battery)) {
-        lit = BATTERY_LOW_COLOR | 0xff000000;
-    }
-    // light enough that the dark number reads on it too, not only on the fill
-    uint32_t unlit = (lit & 0xffffff) | 0x98000000;
-    int percent = battery_percent(&p->battery);
+    // a weak charger can leave the battery low and draining: plugged in shows, not low
+    bool low = battery_low(&p->battery) && !battery_plugged(&p->battery);
     int32_t body_x = x + BATTERY_PAD, body_w = battery_body_w(p);
     int32_t body_y = y + (h - BATTERY_H) / 2;
-    draw_battery(c, body_x, body_y, body_w, BATTERY_H, percent, lit, unlit);
+    draw_battery_level(p, c, body_x, body_y, body_w, BATTERY_H, low);
     char text[16];
-    snprintf(text, sizeof(text), "%d", percent);
+    snprintf(text, sizeof(text), "%d", battery_percent(&p->battery));
     draw_text_centered(c, small_font(p), body_x, body_y, body_w, BATTERY_H, text,
                        p->cfg.background | 0xff000000);
 }
@@ -3545,30 +3555,6 @@ static int on_notifications_owner_changed([[maybe_unused]] sd_bus_message *m, vo
     return 0;
 }
 
-/* Sends a notification, in place of the one with the id `replaces` (0: a new one), and plays the
- * sound file (empty: none). palkki plays it itself: not every notification daemon can (dunst
- * doesn't), and suppress-sound keeps those that do from adding theirs. */
-static void battery_notify(struct palkki *p, uint32_t replaces, const char *icon,
-                           const char *summary, const char *body, bool critical,
-                           const char *sound) {
-    if (p->cfg.battery_sounds && sound[0] != '\0') {
-        char *argv[] = {"pw-play", (char *)sound, nullptr};
-        spawn_detached(argv);
-    }
-    if (!p->tray_ok) {
-        return; // no session bus
-    }
-    // urgency 2 (critical) stays on screen until dismissed in most notification daemons
-    int r = sd_bus_call_method_async(
-        p->tray.bus, nullptr, "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
-        "org.freedesktop.Notifications", "Notify", on_battery_notified, p, "susssasa{sv}i",
-        "palkki", replaces, icon, summary, body, 0, 2, "urgency", "y", critical ? 2 : 1,
-        "suppress-sound", "b", 1, -1);
-    if (r < 0) {
-        fprintf(stderr, "palkki: battery: can't send a notification: %s\n", strerror(-r));
-    }
-}
-
 /* The standard icon name for the charge; icon themes draw these at about 0, 10, 40, 70 and 100%. */
 static const char *battery_icon(int percent, bool charging) {
     static const char *const names[][2] = {
@@ -3580,6 +3566,86 @@ static const char *battery_icon(int percent, bool charging) {
     };
     int i = percent <= 5 ? 0 : percent <= 20 ? 1 : percent <= 55 ? 2 : percent <= 85 ? 3 : 4;
     return names[i][charging];
+}
+
+/* Appends the notification's icon to its hints, as `image-data`: the bar's battery, with a symbol
+ * of what happened for the number, which the text has. */
+static int append_battery_image(struct palkki *p, sd_bus_message *m, enum battery_mark mark) {
+    constexpr int32_t w = BATTERY_NOTIFY_W;
+    constexpr int32_t h = BATTERY_NOTIFY_H;
+    constexpr size_t count = (size_t)w * h;
+    uint32_t *pixels = calloc(count, sizeof(*pixels));
+    uint8_t *rgba = malloc(count * 4);
+    int r = -ENOMEM;
+    if (pixels != nullptr && rgba != nullptr) {
+        struct canvas c = {.pixels = pixels, .width = w, .height = h};
+        int32_t body_w = w - battery_nub_w(h);
+        draw_battery_level(p, &c, 0, 0, body_w, h, mark == BATTERY_MARK_ALERT);
+        draw_battery_mark(&c, (float)body_w / 2, (float)h / 2, 0.68f * (float)h, mark,
+                          p->cfg.background | 0xff000000);
+        // the hint takes bytes in R, G, B, A order, with straight alpha
+        for (size_t i = 0; i < count; i++) {
+            uint32_t px = pixels[i], a = px >> 24;
+            for (int k = 0; k < 3; k++) {
+                uint32_t v = px >> (16 - 8 * k) & 0xff;
+                v = a == 0 ? 0 : (v * 255 + a / 2) / a;
+                rgba[i * 4 + (size_t)k] = (uint8_t)(v > 255 ? 255 : v);
+            }
+            rgba[i * 4 + 3] = (uint8_t)a;
+        }
+        r = sd_bus_message_open_container(m, 'e', "sv");
+        r = r < 0 ? r : sd_bus_message_append(m, "s", "image-data");
+        r = r < 0 ? r : sd_bus_message_open_container(m, 'v', "(iiibiiay)");
+        r = r < 0 ? r : sd_bus_message_open_container(m, 'r', "iiibiiay");
+        // width, height, row length, has alpha, bits per sample, channels
+        r = r < 0 ? r : sd_bus_message_append(m, "iiibii", w, h, w * 4, 1, 8, 4);
+        r = r < 0 ? r : sd_bus_message_append_array(m, 'y', rgba, count * 4);
+        for (int k = 0; k < 3; k++) {
+            r = r < 0 ? r : sd_bus_message_close_container(m);
+        }
+    }
+    free(rgba);
+    free(pixels);
+    return r;
+}
+
+/* Sends a notification, in place of the one with the id `replaces` (0: a new one), and plays the
+ * sound file (empty: none). palkki plays it itself: not every notification daemon can (dunst
+ * doesn't), and suppress-sound keeps those that do from adding theirs. */
+static void battery_notify(struct palkki *p, uint32_t replaces, enum battery_mark mark,
+                           bool critical, const char *summary, const char *body,
+                           const char *sound) {
+    if (p->cfg.battery_sounds && sound[0] != '\0') {
+        char *argv[] = {"pw-play", (char *)sound, nullptr};
+        spawn_detached(argv);
+    }
+    if (!p->tray_ok) {
+        return; // no session bus
+    }
+    // the theme's icon is for daemons that don't show images sent to them
+    int percent = battery_percent(&p->battery);
+    const char *icon = mark != BATTERY_MARK_ALERT
+                           ? battery_icon(percent, battery_plugged(&p->battery))
+                       : critical ? "battery-empty"
+                                  : "battery-caution";
+    // urgency 2 (critical) stays on screen until dismissed in most notification daemons
+    sd_bus_message *m = nullptr;
+    int r = sd_bus_message_new_method_call(p->tray.bus, &m, "org.freedesktop.Notifications",
+                                           "/org/freedesktop/Notifications",
+                                           "org.freedesktop.Notifications", "Notify");
+    r = r < 0 ? r : sd_bus_message_append(m, "susssas", "palkki", replaces, icon, summary, body, 0);
+    r = r < 0 ? r : sd_bus_message_open_container(m, 'a', "{sv}");
+    r = r < 0 ? r
+              : sd_bus_message_append(m, "{sv}{sv}", "urgency", "y", critical ? 2 : 1,
+                                      "suppress-sound", "b", 1);
+    r = r < 0 ? r : append_battery_image(p, m, mark);
+    r = r < 0 ? r : sd_bus_message_close_container(m);
+    r = r < 0 ? r : sd_bus_message_append(m, "i", -1);
+    r = r < 0 ? r : sd_bus_call_async(p->tray.bus, nullptr, m, on_battery_notified, p, 0);
+    sd_bus_message_unref(m);
+    if (r < 0) {
+        fprintf(stderr, "palkki: battery: can't send a notification: %s\n", strerror(-r));
+    }
 }
 
 /* Notifies when the battery is fully charged, once until the charger is unplugged. Not when it
@@ -3602,8 +3668,8 @@ static void battery_full_notify(struct palkki *p, int percent) {
         return;
     }
     p->battery_high_sent = true; // full after charging in sleep: this one says enough
-    battery_notify(p, p->battery_notification, battery_icon(percent, true), "Battery fully charged",
-                   "You can unplug the charger", false, p->cfg.battery_sound_full);
+    battery_notify(p, p->battery_notification, BATTERY_MARK_CHECK, false, "Battery fully charged",
+                   "You can unplug the charger", p->cfg.battery_sound_full);
 }
 
 /* Notifies when the battery has charged to `battery_warn_high`, once until the charger is
@@ -3623,9 +3689,8 @@ static void battery_high_notify(struct palkki *p, int percent) {
     p->battery_high_sent = true;
     char summary[64];
     snprintf(summary, sizeof(summary), "Battery charged to %d%%", percent);
-    battery_notify(p, 0, battery_icon(percent, true), summary,
-                   "Unplug the charger to keep the battery healthy", false,
-                   p->cfg.battery_sound_high);
+    battery_notify(p, 0, BATTERY_MARK_HEART, false, summary,
+                   "Unplug the charger to keep the battery healthy", p->cfg.battery_sound_high);
 }
 
 /* Notifies when the charger is plugged in or out, and when the charge gets to `battery_warn_low`
@@ -3651,8 +3716,8 @@ static void battery_events_notify(struct palkki *p) {
         p->battery_full_below = percent < 100;
         // in place of the last one, if still on screen: it no longer holds. Any warning can wait:
         // the battery may say it is discharging for a moment more.
-        battery_notify(p, p->battery_notification, battery_icon(percent, true), "Charger connected",
-                       body, false, p->cfg.battery_sound_plug);
+        battery_notify(p, p->battery_notification, BATTERY_MARK_PLUG, false, "Charger connected",
+                       body, p->cfg.battery_sound_plug);
         return;
     }
     if (plugged) {
@@ -3680,8 +3745,8 @@ static void battery_events_notify(struct palkki *p) {
     }
     if (warning <= p->battery_warned) {
         if (changed) {
-            battery_notify(p, p->battery_notification, battery_icon(percent, false),
-                           "Charger disconnected", body, false, p->cfg.battery_sound_unplug);
+            battery_notify(p, p->battery_notification, BATTERY_MARK_UNPLUGGED, false,
+                           "Charger disconnected", body, p->cfg.battery_sound_unplug);
         }
         return;
     }
@@ -3698,13 +3763,10 @@ static void battery_events_notify(struct palkki *p) {
     }
     // each a new notification, except in place of a "Charger connected" that no longer holds
     uint32_t replaces = changed ? p->battery_notification : 0;
-    if (warning == BATTERY_WARN_CRITICAL) {
-        battery_notify(p, replaces, "battery-empty", "Battery critically low", body, true,
-                       p->cfg.battery_sound_critical);
-    } else {
-        battery_notify(p, replaces, "battery-caution", "Battery low", body, false,
-                       p->cfg.battery_sound_low);
-    }
+    bool critical = warning == BATTERY_WARN_CRITICAL;
+    battery_notify(p, replaces, BATTERY_MARK_ALERT, critical,
+                   critical ? "Battery critically low" : "Battery low", body,
+                   critical ? p->cfg.battery_sound_critical : p->cfg.battery_sound_low);
 }
 
 static void on_battery_changed(void *data) {

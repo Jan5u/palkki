@@ -298,7 +298,9 @@ On battery power, palkki sends a notification at 20% and a critical one at 5%
 when you plug in or unplug the charger (unplugged with a low battery, only the warning).
 Charging to 90% (`battery_warn_high`) sends one too, as a battery kept full wears faster, and so
 does reaching full charge (`battery_notify_full`), each once until you unplug. They need a
-notification daemon, such as dunst. Each plays a sound, changed with `battery_sound_low`,
+notification daemon, such as dunst. Their icon is the bar's battery with a symbol in it: a plug,
+with a cross beside it when unplugged, a heart at 90%, a check mark when full, and an
+exclamation mark, in red, when low. Each plays a sound, changed with `battery_sound_low`,
 `battery_sound_critical`, `battery_sound_high`, `battery_sound_full`, `battery_sound_plug` and
 `battery_sound_unplug`: a file `pw-play` can play (ogg, wav, flac, ...), where `~/` is your home
 and a relative path starts at the config's directory. `battery_sounds = off` silences them all.

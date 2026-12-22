@@ -757,23 +757,80 @@ static float sd_round_box(float px, float py, float hx, float hy, float r) {
     return sqrtf(ox * ox + oy * oy) + fminf(fmaxf(qx, qy), 0) - r;
 }
 
+int32_t battery_nub_w(int32_t h) { return (h + 2) / 4; }
+
 void draw_battery(struct canvas *c, int32_t x, int32_t y, int32_t w, int32_t h, int percent,
                   uint32_t lit, uint32_t unlit) {
     float hx = (float)w / 2, hy = (float)h / 2;
     float cx = (float)x + hx, cy = (float)y + hy;
     float r = 0.3f * (float)h;
+    int32_t nub_w = battery_nub_w(h);
+    float gap = (float)nub_w / 3;
     percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
     int32_t fill_end = x + (percent * w + 50) / 100;
     for (int32_t row = y < 0 ? 0 : y; row < y + h && row < c->height; row++) {
         uint32_t *line = c->pixels + (size_t)row * (size_t)c->width;
-        for (int32_t col = x < 0 ? 0 : x; col < x + w + BATTERY_NUB_W && col < c->width; col++) {
+        for (int32_t col = x < 0 ? 0 : x; col < x + w + nub_w && col < c->width; col++) {
             float px = (float)col + 0.5f, py = (float)row + 0.5f;
             cover(&line[col], sd_round_box(px - cx, py - cy, hx, hy, r),
                   col < fill_end ? lit : unlit);
-            // the nub: the right half of a rounded box, a pixel off the body
-            float nub = sd_round_box(px - (cx + hx + 1), py - cy, (float)BATTERY_NUB_W - 1,
-                                     0.2f * (float)h, 1);
-            cover(&line[col], fmaxf(nub, cx + hx + 1 - px), percent == 100 ? lit : unlit);
+            // the nub: the right half of a rounded box, a little off the body
+            float nub = sd_round_box(px - (cx + hx + gap), py - cy, (float)nub_w - gap,
+                                     0.2f * (float)h, gap);
+            cover(&line[col], fmaxf(nub, cx + hx + gap - px), percent == 100 ? lit : unlit);
+        }
+    }
+}
+
+/* Distance from (x, y) to a line from a to b, r thick on each side, with round ends. */
+static float sd_line(float x, float y, float ax, float ay, float bx, float by, float r) {
+    float dx = bx - ax, dy = by - ay;
+    float len2 = dx * dx + dy * dy;
+    float t = len2 > 0 ? ((x - ax) * dx + (y - ay) * dy) / len2 : 0;
+    t = fminf(fmaxf(t, 0), 1);
+    return hypotf(x - ax - t * dx, y - ay - t * dy) - r;
+}
+
+/* A plug lying on its side, its prongs to the right. */
+static float sd_plug(float x, float y) {
+    float d = fminf(hypotf(x + 0.1f, y) - 0.6f, sd_round_box(x - 0.18f, y, 0.28f, 0.6f, 0.08f));
+    d = fminf(d, sd_line(x, fabsf(y), 0.4f, 0.3f, 0.9f, 0.3f, 0.12f));
+    return fminf(d, sd_line(x, y, -0.6f, 0, -1.15f, 0, 0.12f));
+}
+
+/* Distance to a mark, in coordinates where it is about 2 high around (0, 0). */
+static float sd_mark(float x, float y, enum battery_mark mark) {
+    switch (mark) {
+    case BATTERY_MARK_PLUG:
+        return sd_plug(x, y);
+    case BATTERY_MARK_UNPLUGGED: {
+        // not a line across the plug: that blurs into it at the size notifications show
+        float cx = fabsf(x - 1.05f), cy = fabsf(y); // both strokes of the cross are one, mirrored
+        return fminf(sd_plug(x + 0.55f, y), sd_line(cx, cy, 0, 0, 0.32f, 0.32f, 0.13f));
+    }
+    case BATTERY_MARK_HEART: {
+        // a square standing on its corner, with a circle on each of its upper sides
+        float u = (x + y - 0.05f) * 0.7071f, v = (y - 0.05f - x) * 0.7071f;
+        return fminf(sd_round_box(u, v, 0.5f, 0.5f, 0.06f),
+                     hypotf(fabsf(x) - 0.3535f, y + 0.3035f) - 0.5f);
+    }
+    case BATTERY_MARK_CHECK:
+        return fminf(sd_line(x, y, -0.75f, 0.05f, -0.2f, 0.6f, 0.16f),
+                     sd_line(x, y, -0.2f, 0.6f, 0.8f, -0.55f, 0.16f));
+    case BATTERY_MARK_ALERT:
+        return fminf(sd_line(x, y, 0, -0.75f, 0, 0.15f, 0.17f), hypotf(x, y - 0.72f) - 0.2f);
+    }
+    return 1;
+}
+
+void draw_battery_mark(struct canvas *c, float cx, float cy, float size, enum battery_mark mark,
+                       uint32_t color) {
+    float s = size / 2;
+    for (int32_t row = 0; row < c->height; row++) {
+        uint32_t *line = c->pixels + (size_t)row * (size_t)c->width;
+        for (int32_t col = 0; col < c->width; col++) {
+            float x = ((float)col + 0.5f - cx) / s, y = ((float)row + 0.5f - cy) / s;
+            cover(&line[col], sd_mark(x, y, mark) * s, color);
         }
     }
 }
