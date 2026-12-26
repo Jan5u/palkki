@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <vector>
 
+#include "DecorationMode.hpp"
 #include "Maximize.hpp"
 #include "Util.hpp"
 #include "globals.hpp"
@@ -257,6 +258,40 @@ void KeepClear::onWindowOpen(PHLWINDOW window) {
             showAt(window, entry->start.copy().translate({0.0, entry->shift}));
         }
     }
+}
+
+// Hyprland centres a new floating window in the free area at the size the app picked. The top of
+// one as big as the screen ends up above the screen, and its title bar, which goes around the
+// window's box, further still: nothing left to drag it by.
+void KeepClear::fitOnOpen(PHLWINDOW window) {
+    if (!validMapped(window) || !window->isFloating() ||
+        Fullscreen::controller()->isFullscreen(window) || Maximize::isMaximized(window))
+        return;
+    // an X11 window without decorations that covers the screen means to (a borderless game),
+    // and an override-redirect one places itself
+    if (window->backend().isX11() &&
+        (window->backend().traits().overrideRedirect || !wantsServerDecorations(window)))
+        return;
+    const auto monitor = window->m_monitor.lock();
+    if (!monitor)
+        return;
+
+    // the window's box is its content; the title bar and border go around it
+    const auto reserved = window->getFullWindowReservedArea();
+    const CBox free = monitor->logicalBoxMinusReserved();
+    const CBox area = {free.pos() + reserved.topLeft,
+                       free.size() - (reserved.topLeft + reserved.bottomRight)};
+    const CBox box = window->layoutTarget()->position();
+    if (area.w < 1 || area.h < 1 || box.w < 1 || box.h < 1)
+        return;
+    // one that fits stays where it is, unless its title bar is cut off at the top
+    if (box.w <= area.w && box.h <= area.h && box.y >= area.y)
+        return;
+
+    CBox fitted = box;
+    fitted.w = std::min(box.w, area.w);
+    fitted.h = std::min(box.h, area.h);
+    window->layoutTarget()->setPositionGlobal(Util::clampInto(fitted, area).round());
 }
 
 void KeepClear::onWindowClose(PHLWINDOW window) {

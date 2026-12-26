@@ -466,6 +466,9 @@ one there, in `$XDG_STATE_HOME/palkki/window-positions` (`remember_positions = f
 off). A second window of an app that's already open gets that window's size, offset by 32 px.
 Dialogs, fullscreen windows and spots on monitors that are gone are left to Hyprland.
 
+A new window that has no remembered place and opens too big for the screen is shrunk
+to fit between the screen's edges and the bars, with its title bar in view.
+
 ### X11 apps
 
 - Apps that draw their own title bar and edges (Steam) ask to be moved or resized with

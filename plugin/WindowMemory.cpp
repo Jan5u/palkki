@@ -132,9 +132,9 @@ static void placeAt(PHLWINDOW window, const CBox &box) {
     target->setPositionGlobal(box);
 }
 
-void WindowMemory::onOpen(PHLWINDOW window) {
+bool WindowMemory::onOpen(PHLWINDOW window) {
     if (!remembers(window))
-        return;
+        return false;
 
     const auto &appID = window->metadata().appID();
 
@@ -162,4 +162,7 @@ void WindowMemory::onOpen(PHLWINDOW window) {
         placeAt(window, cascaded(saved->second));
     else if (!anyOther && haveSaved)
         placeAt(window, saved->second);
+    else
+        return false;
+    return true;
 }
