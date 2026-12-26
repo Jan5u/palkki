@@ -69,10 +69,17 @@ battery_sounds = on
 # battery_sound_plug = /usr/share/sounds/ocean/stereo/power-plug.oga
 # battery_sound_unplug = /usr/share/sounds/ocean/stereo/power-unplug.oga
 
-# the clock's calendar, the Wi-Fi panel, menus and the window thumbnail: translucent and
+# the speaker icon left of the Wi-Fi one and its panel (PipeWire): on or off
+audio = on
+
+# a popup showing the volume when the media keys change it: on or off
+volume_osd = on
+
+# the clock's calendar, the Wi-Fi and audio panels, menus and the window thumbnail: translucent and
 # blurred like the bar (on), or opaque (off)
 calendar_transparency = on
 wifi_transparency = on
+audio_transparency = on
 menu_transparency = on
 thumbnail_transparency = on
 

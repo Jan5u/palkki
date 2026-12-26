@@ -692,6 +692,79 @@ void draw_wifi_signal(struct canvas *c, int32_t x, int32_t y, int32_t size, int 
     }
 }
 
+/* Signed distance from p to the polygon v: negative inside. (Inigo Quilez's sdPolygon.) */
+static float sd_polygon(float px, float py, const float v[][2], int n) {
+    float d = 1e9f;
+    bool inside = false;
+    for (int i = 0, j = n - 1; i < n; j = i++) {
+        d = fminf(d, sd_segment(px, py, v[i][0], v[i][1], v[j][0], v[j][1]));
+        if ((v[i][1] > py) != (v[j][1] > py) &&
+            px < (v[j][0] - v[i][0]) * (py - v[i][1]) / (v[j][1] - v[i][1]) + v[i][0]) {
+            inside = !inside;
+        }
+    }
+    return inside ? -d : d;
+}
+
+void draw_speaker(struct canvas *c, int32_t x, int32_t y, int32_t size, int level, bool muted,
+                  uint32_t lit, uint32_t unlit) {
+    // in a unit box, y down
+    static const float body[6][2] = {{0.11f, 0.40f}, {0.22f, 0.40f}, {0.40f, 0.24f},
+                                     {0.40f, 0.76f}, {0.22f, 0.60f}, {0.11f, 0.60f}};
+    static const float radius[3] = {0.17f, 0.31f, 0.45f}; // the waves', about (wave_x, 0.5)
+    const float wave_x = 0.42f, half = 0.036f, round = 0.03f, cos45 = 0.70710678f;
+    float s = (float)size;
+    for (int32_t row = y < 0 ? 0 : y; row < y + size && row < c->height; row++) {
+        uint32_t *line = c->pixels + (size_t)row * (size_t)c->width;
+        for (int32_t col = x < 0 ? 0 : x; col < x + size && col < c->width; col++) {
+            float px = ((float)(col - x) + 0.5f) / s, py = ((float)(row - y) + 0.5f) / s;
+            cover(&line[col], (sd_polygon(px, py, body, 6) - round) * s, lit);
+            if (muted) {
+                // a cross where the waves were: a slash over the body is lost at the bar's size
+                float d = fminf(sd_segment(px, py, 0.58f, 0.36f, 0.86f, 0.64f),
+                                sd_segment(px, py, 0.58f, 0.64f, 0.86f, 0.36f));
+                cover(&line[col], (d - half * 1.2f) * s, lit);
+                continue;
+            }
+            float wx = px - wave_x, wy = fabsf(py - 0.5f);
+            float len = sqrtf(wx * wx + wy * wy);
+            for (int i = 0; i < 3; i++) {
+                float r = radius[i], d;
+                if (wx > wy) { // within 45 degrees of straight right
+                    d = fabsf(len - r);
+                } else { // past the arc's end: its round cap
+                    float ex = wx - r * cos45, ey = wy - r * cos45;
+                    d = sqrtf(ex * ex + ey * ey);
+                }
+                cover(&line[col], (d - half) * s, i < level ? lit : unlit);
+            }
+        }
+    }
+}
+
+void draw_mic(struct canvas *c, int32_t x, int32_t y, int32_t size, bool muted, uint32_t color) {
+    float s = (float)size;
+    for (int32_t row = y < 0 ? 0 : y; row < y + size && row < c->height; row++) {
+        uint32_t *line = c->pixels + (size_t)row * (size_t)c->width;
+        for (int32_t col = x < 0 ? 0 : x; col < x + size && col < c->width; col++) {
+            float px = ((float)(col - x) + 0.5f) / s, py = ((float)(row - y) + 0.5f) / s;
+            // the capsule, the cradle under it, the stand
+            float d = sd_segment(px, py, 0.5f, 0.27f, 0.5f, 0.45f) - 0.125f;
+            float cx = px - 0.5f, cy = py - 0.45f;
+            float cradle =
+                cy > 0 ? fabsf(sqrtf(cx * cx + cy * cy) - 0.24f) : hypotf(fabsf(cx) - 0.24f, cy);
+            d = fminf(d, cradle - 0.036f);
+            d = fminf(d, sd_segment(px, py, 0.5f, 0.69f, 0.5f, 0.84f) - 0.036f);
+            d = fminf(d, sd_segment(px, py, 0.37f, 0.85f, 0.63f, 0.85f) - 0.036f);
+            if (muted) {
+                float slash = sd_segment(px, py, 0.2f, 0.16f, 0.8f, 0.84f) - 0.045f;
+                d = fminf(fmaxf(d, 0.06f - slash), slash);
+            }
+            cover(&line[col], d * s, color);
+        }
+    }
+}
+
 void draw_refresh(struct canvas *c, int32_t x, int32_t y, int32_t size, float turn,
                   uint32_t color) {
     const float pi = 3.14159265f;

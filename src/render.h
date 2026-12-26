@@ -70,6 +70,16 @@ void fill_rounded_rect(struct canvas *c, int32_t x, int32_t y, int32_t w, int32_
 void draw_wifi_signal(struct canvas *c, int32_t x, int32_t y, int32_t size, int level, bool slash,
                       uint32_t lit, uint32_t unlit);
 
+/*
+ * A speaker in a size x size box at (x, y), its body in lit, with three sound waves: the first
+ * `level` (0-3) in lit, the rest in unlit. muted draws a cross in place of the waves.
+ */
+void draw_speaker(struct canvas *c, int32_t x, int32_t y, int32_t size, int level, bool muted,
+                  uint32_t lit, uint32_t unlit);
+
+/* A microphone, likewise; muted draws a line across it, with a gap cut around it. */
+void draw_mic(struct canvas *c, int32_t x, int32_t y, int32_t size, bool muted, uint32_t color);
+
 /* A refresh symbol (a circular arrow running clockwise) in a size x size box at (x, y), turned
  * clockwise by `turn` (0-1 is a whole turn) about the box's center. */
 void draw_refresh(struct canvas *c, int32_t x, int32_t y, int32_t size, float turn,
