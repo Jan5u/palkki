@@ -85,6 +85,27 @@ void draw_mic(struct canvas *c, int32_t x, int32_t y, int32_t size, bool muted, 
 void draw_refresh(struct canvas *c, int32_t x, int32_t y, int32_t size, float turn,
                   uint32_t color);
 
+/* What the nub of a battery h high adds right of its body, with the gap between them. */
+int32_t battery_nub_w(int32_t h);
+
+/* A solid battery lying on its side: a w x h body at (x, y) with the nub to its right, in lit from
+ * the left up to percent and in unlit past it. Each color's alpha is its opacity. */
+void draw_battery(struct canvas *c, int32_t x, int32_t y, int32_t w, int32_t h, int percent,
+                  uint32_t lit, uint32_t unlit);
+
+/* What a battery notification is about, as the symbol in its battery. */
+enum battery_mark {
+    BATTERY_MARK_PLUG,      // the charger was plugged in
+    BATTERY_MARK_UNPLUGGED, // and out: the plug with a cross beside it
+    BATTERY_MARK_HEART,     // charged enough for the battery's health
+    BATTERY_MARK_CHECK,     // full
+    BATTERY_MARK_ALERT,     // low: an exclamation mark
+};
+
+/* The symbol, about size high, centered on (cx, cy). */
+void draw_battery_mark(struct canvas *c, float cx, float cy, float size, enum battery_mark mark,
+                       uint32_t color);
+
 /* Makes the canvas's corners transparent outside a radius r rounding, antialiased. */
 void round_corners(struct canvas *c, int32_t r);
 

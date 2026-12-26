@@ -43,7 +43,33 @@ thumbnails = on
 # passwords when NetworkManager needs one (it is NM's secret agent): on or off
 wifi = on
 
-# the speaker icon left of it and its panel (PipeWire): on or off
+# the battery icon left of the clock and low battery and charger notifications,
+# when there is a battery (needs UPower): on or off
+battery = on
+
+# the charge, in percent, of the low and the critical battery notification (0: never)
+battery_warn_low = 20
+battery_warn_critical = 5
+
+# while charging, the charge to unplug the charger at, to keep the battery healthy (0: never)
+battery_warn_high = 90
+
+# a notification when the battery is fully charged: on or off
+battery_notify_full = on
+
+# the battery notifications' sounds: on or off
+battery_sounds = on
+
+# each one's sound file (ogg, wav, flac, ...), or none: low, critical, high, full, and when
+# the charger is plugged in or out. Unset, they come from the freedesktop and Ocean sound themes.
+# battery_sound_low = /usr/share/sounds/freedesktop/stereo/dialog-warning.oga
+# battery_sound_critical = /usr/share/sounds/freedesktop/stereo/dialog-warning.oga
+# battery_sound_high = /usr/share/sounds/ocean/stereo/battery-full.oga
+# battery_sound_full = /usr/share/sounds/ocean/stereo/battery-full.oga
+# battery_sound_plug = /usr/share/sounds/ocean/stereo/power-plug.oga
+# battery_sound_unplug = /usr/share/sounds/ocean/stereo/power-unplug.oga
+
+# the speaker icon left of the Wi-Fi one and its panel (PipeWire): on or off
 audio = on
 
 # a popup showing the volume when the media keys change it: on or off

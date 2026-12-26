@@ -73,6 +73,7 @@ palkki = executable(
   'src/calendar.c',
   'src/util.c',
   'src/wifi.c',
+  'src/battery.c',
   'src/audio.c',
   protocol_srcs,
   dependencies: [

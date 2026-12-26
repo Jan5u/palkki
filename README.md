@@ -11,6 +11,8 @@ to windows that don't draw their own and adds minimize, maximize and window snap
 - **System tray** (StatusNotifierItem + dbusmenu).
 - **Wi-Fi** icon and panel (NetworkManager): pick, join and forget networks, and type Wi-Fi
   passwords in the panel; palkki is NetworkManager's secret agent, so no nm-applet is needed.
+- **Battery** icon with the percentage in it (UPower), and a popup with the time left and power
+  draw.
 - **Volume** icon and panel (PipeWire): the output and input devices, their volumes, and each
   app's; a popup shows the volume when the media keys change it.
 - **Clock** with a month calendar.
@@ -62,11 +64,15 @@ clangd picks up `build/compile_commands.json`.
 
 Dependencies:
 
-- wayland-client, freetype2, fontconfig, libsystemd (sd-bus, for the tray, the portal and
-  NetworkManager), libxkbcommon (typing in the Wi-Fi password field), libpipewire (audio)
+- wayland-client, freetype2, fontconfig, libsystemd (sd-bus, for the tray, the portal,
+  NetworkManager and UPower), libxkbcommon (typing in the Wi-Fi password field), libpipewire
+  (audio)
 - gdk-pixbuf2 (optional): tray icons given by theme name (PNG, and SVG through librsvg's
   loader). Without it, only icons that apps send as pixels show.
 - the Hyprland headers (optional): to build the title bar plugin
+- UPower (optional, at run time): the battery icon
+- pw-play (PipeWire) and sound-theme-freedesktop (optional, at run time): the battery
+  notifications' sounds; with ocean-sound-theme, the charger's and the charged battery's come from it
 - meson, ninja, wayland-protocols, wayland-scanner (at build time)
 
 `protocol/*.xml` are vendored from wlr-protocols and hyprland-protocols.
@@ -102,14 +108,14 @@ stderr and keep their default.
 
 | Key | What it colors |
 | --- | --- |
-| `background` | the bar, menus, the calendar, the Wi-Fi panel and the thumbnail (default black); `#rrggbbaa` makes it translucent |
+| `background` | the bar, menus, the calendar, the Wi-Fi panel, the battery popup and the thumbnail (default black); `#rrggbbaa` makes it translucent |
 | `border` | a line along the bar's top edge: a color, or `none` (the default) |
-| `accent` | menu check marks, today in the calendar, the Wi-Fi switch, Connect buttons and password field, and the underline unless `underline` is set |
+| `accent` | menu check marks, today in the calendar, the Wi-Fi switch, Connect buttons and password field, the battery's fill while plugged in, and the underline unless `underline` is set |
 | `underline` | under the focused window's button: a color, or `none` |
 | `button` | menu separators, the Wi-Fi panel's open row |
 | `button_active` | the hovered menu row or Wi-Fi network, the Wi-Fi panel's buttons |
-| `text` | text, the Wi-Fi signal arcs |
-| `text_dim` | minimized windows, disabled menu rows, the Wi-Fi panel's second lines |
+| `text` | text, the Wi-Fi signal arcs, the battery icon |
+| `text_dim` | minimized windows, disabled menu rows, the Wi-Fi panel's and battery popup's second lines |
 
 Window buttons have no background of their own: their icons sit on the bar.
 
@@ -124,18 +130,18 @@ Hyprland config, and an unset one falls back to it.
 | Key | Values | Default |
 | --- | --- | --- |
 | `blur` | `on`: blur behind a translucent bar (`ext-background-effect-v1`) | `on` |
-| `menu_transparency` | `on`: the tray, window, power and title bar menus follow `background`'s alpha; `off`: opaque | `on` |
+| `menu_transparency` | `on`: the tray, window, power and title bar menus and the battery popup follow `background`'s alpha; `off`: opaque | `on` |
 | `calendar_transparency` | the same for the calendar | `on` |
 | `wifi_transparency` | the same for the Wi-Fi panel | `on` |
 | `audio_transparency` | the same for the audio panel and the volume popup | `on` |
 | `thumbnail_transparency` | the same for the thumbnail's title and frame (the window image stays as it is) | `on` |
 | `menu_opacity` | how opaque translucent menus are, in percent | `background`'s alpha |
-| `corner_radius` | rounds menus, the calendar, the Wi-Fi and audio panels and the thumbnail, in px | `0` |
+| `corner_radius` | rounds menus, the calendar, the Wi-Fi and audio panels, the battery and volume popups and the thumbnail, in px | `0` |
 
 A menu often has a window behind it, where the bar has only the wallpaper, so a menu may need
 more opacity than the bar to look the same. Set `corner_radius` to Hyprland's
 `decoration.rounding` to match your windows. A compositor without the blur protocol shows the
-bar unblurred. Menus, the calendar and the panels also need the `blur_popups` layer rule from
+bar unblurred. Menus, the calendar, the panels and the battery popup also need the `blur_popups` layer rule from
 [Running](#running) to be blurred: `decoration.blur.popups` covers windows' popups, not those of
 layers.
 
@@ -147,13 +153,25 @@ layers.
 | `windows` | `all`: every bar lists every window; `monitor`: only the windows on that bar's monitor | `all` |
 | `thumbnails` | the live preview shown when hovering a window button, `on` or `off` | `on` |
 | `wifi` | the Wi-Fi icon and panel, and palkki as NetworkManager's secret agent, `on` or `off` | `on` |
+| `battery` | the battery icon, its popup and its notifications, `on` or `off` | `on` |
+| `battery_warn_low` | the charge, in percent, the low battery notification is sent at; `0`: never | `20` |
+| `battery_warn_critical` | the same for the critical one | `5` |
+| `battery_warn_high` | the charge to unplug the charger at, to keep the battery healthy; `0`: no notification | `90` |
+| `battery_notify_full` | a notification when the battery is fully charged, `on` or `off` | `on` |
+| `battery_sounds` | the battery notifications' sounds, `on` or `off` | `on` |
+| `battery_sound_low` | the sound file of the low battery notification, or `none` | freedesktop's `dialog-warning` |
+| `battery_sound_critical` | the critical one's | freedesktop's `dialog-warning` |
+| `battery_sound_high` | the one at `battery_warn_high` | Ocean's `battery-full`, else freedesktop's `complete` |
+| `battery_sound_full` | the one when fully charged | the same |
+| `battery_sound_plug` | the one for plugging in the charger | Ocean's `power-plug`, else freedesktop's |
+| `battery_sound_unplug` | the one for unplugging it | Ocean's `power-unplug`, else freedesktop's |
 | `audio` | the speaker icon and its panel, `on` or `off` | `on` |
 | `volume_osd` | the popup showing the volume when it changes, `on` or `off` (needs `audio`) | `on` |
 | `wallpaper_command` | the shell command "Change wallpaper…" runs, see below; `none` removes the row | swaybg |
 | `matugen` | `on` or `off`, see [Matugen](#matugen) | `off` |
 | `include` | reads another file's settings in place of this line | |
 
-All bars show the same windows, tray, Wi-Fi icon and clock. A monitor plugged in later gets its bar when it
+All bars show the same windows, tray, Wi-Fi and battery icons and clock. A monitor plugged in later gets its bar when it
 matches `monitors`, and changing the setting adds or removes bars right away. Thumbnails and
 menus open on the bar that was hovered or clicked. With `windows = monitor`, a window moved to
 another monitor moves to that monitor's bar. A window whose monitor is not known yet shows on
@@ -243,7 +261,7 @@ tray only when they start (Electron: Discord, VS Code, ...) need a restart after
 
 ### Wi-Fi
 
-With NetworkManager running and a wifi device, an icon left of the clock shows the connection:
+With NetworkManager running and a wifi device, an icon left of the battery and clock shows the connection:
 the signal of the network you are on, all dim when not connected, faded while connecting, and
 slashed when Wi-Fi is off. Left or right click it for the Wi-Fi panel:
 
@@ -271,6 +289,28 @@ also running, either may ask.
 
 The switch goes through polkit: NetworkManager allows it without a password in a local session,
 otherwise hyprpolkitagent asks. `wifi = off` removes the icon and palkki's agent.
+
+### Battery
+
+With UPower and a battery, an icon left of the clock is filled to the charge level, with the
+percentage as a number inside it. The fill is the `accent` color while plugged in. The icon
+turns red when UPower warns that the battery is low. With one battery the percentage is read
+from the kernel every two seconds; several are shown as one, with UPower's percentage, which can
+be half a minute old. Left or right click the icon for what the battery is doing, the time left
+or until full, and how many watts it draws or charges at.
+
+On battery power, palkki sends a notification at 20% and a critical one at 5%
+(`battery_warn_low` and `battery_warn_critical`), each once until you plug in again, and one
+when you plug in or unplug the charger (unplugged with a low battery, only the warning).
+Charging to 90% (`battery_warn_high`) sends one too, as a battery kept full wears faster, and so
+does reaching full charge (`battery_notify_full`), each once until you unplug. They need a
+notification daemon, such as dunst. Their icon is the bar's battery with a symbol in it: a plug,
+with a cross beside it when unplugged, a heart at 90%, a check mark when full, and an
+exclamation mark, in red, when low. Each plays a sound, changed with `battery_sound_low`,
+`battery_sound_critical`, `battery_sound_high`, `battery_sound_full`, `battery_sound_plug` and
+`battery_sound_unplug`: a file `pw-play` can play (ogg, wav, flac, ...), where `~/` is your home
+and a relative path starts at the config's directory. `battery_sounds = off` silences them all.
+`battery = off` removes the icon and the notifications.
 
 ### Audio
 

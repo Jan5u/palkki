@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 void config_defaults(struct palkki_config *cfg) {
     *cfg = (struct palkki_config){
@@ -17,6 +18,12 @@ void config_defaults(struct palkki_config *cfg) {
         .calendar_transparency = true,
         .wifi_transparency = true,
         .wifi = true,
+        .battery = true,
+        .battery_warn_low = 20,
+        .battery_warn_critical = 5,
+        .battery_warn_high = 90,
+        .battery_notify_full = true,
+        .battery_sounds = true,
         .audio = true,
         .volume_osd = true,
         .audio_transparency = true,
@@ -36,6 +43,17 @@ void config_defaults(struct palkki_config *cfg) {
     };
     snprintf(cfg->wallpaper_command, sizeof(cfg->wallpaper_command), "%s",
              CONFIG_DEFAULT_WALLPAPER_COMMAND);
+    snprintf(cfg->battery_sound_low, PATH_MAX, "%s", CONFIG_SOUND_LOW);
+    snprintf(cfg->battery_sound_critical, PATH_MAX, "%s", CONFIG_SOUND_LOW);
+    const char *charged = access(CONFIG_SOUND_CHARGED, R_OK) == 0 ? CONFIG_SOUND_CHARGED
+                                                                  : CONFIG_SOUND_CHARGED_FALLBACK;
+    snprintf(cfg->battery_sound_high, PATH_MAX, "%s", charged);
+    snprintf(cfg->battery_sound_full, PATH_MAX, "%s", charged);
+    snprintf(cfg->battery_sound_plug, PATH_MAX, "%s",
+             access(CONFIG_SOUND_PLUG, R_OK) == 0 ? CONFIG_SOUND_PLUG : CONFIG_SOUND_PLUG_FALLBACK);
+    snprintf(cfg->battery_sound_unplug, PATH_MAX, "%s",
+             access(CONFIG_SOUND_UNPLUG, R_OK) == 0 ? CONFIG_SOUND_UNPLUG
+                                                    : CONFIG_SOUND_UNPLUG_FALLBACK);
 }
 
 bool config_wants_monitor(const struct palkki_config *cfg, const char *name) {
@@ -128,8 +146,8 @@ static char *trim(char *s) {
     return s;
 }
 
-/* An include's path: `~/` is the home directory, a relative path is relative to the directory of
- * the file that includes it. False if it doesn't fit. */
+/* The path of an include or a sound: `~/` is the home directory, a relative path is relative to the
+ * directory of the file it is set in. False if it doesn't fit. */
 static bool include_path(char out[PATH_MAX], const char *value, const char *from) {
     const char *home = getenv("HOME");
     int n;
@@ -143,6 +161,29 @@ static bool include_path(char out[PATH_MAX], const char *value, const char *from
         n = snprintf(out, PATH_MAX, "%.*s/%s", dir_len, slash != nullptr ? from : ".", value);
     }
     return n >= 0 && n < PATH_MAX;
+}
+
+/* `battery_sound_* = path`, or none. A file that can't be read is reported and not used. */
+static void parse_sound(char *value, char out[PATH_MAX], const char *key, const char *path,
+                        int lineno) {
+    char *hash = strchr(value, '#');
+    if (hash != nullptr) {
+        *hash = '\0';
+    }
+    value = trim(value);
+    char file[PATH_MAX];
+    if (*value == '\0') {
+        fprintf(stderr, "palkki: %s:%d: %s: expected a sound file or none\n", path, lineno, key);
+    } else if (strcmp(value, "none") == 0) {
+        out[0] = '\0';
+    } else if (!include_path(file, value, path)) {
+        fprintf(stderr, "palkki: %s:%d: %s: path too long\n", path, lineno, key);
+    } else if (access(file, R_OK) != 0) {
+        fprintf(stderr, "palkki: %s:%d: %s: can't read %s: %s\n", path, lineno, key, file,
+                strerror(errno));
+    } else {
+        memcpy(out, file, PATH_MAX);
+    }
 }
 
 static void load_file(struct palkki_config *cfg, const char *path, int depth, bool *underline_set);
@@ -253,6 +294,9 @@ static void load_file(struct palkki_config *cfg, const char *path, int depth, bo
         {"calendar_transparency", &cfg->calendar_transparency, "on", "off"},
         {"wifi_transparency", &cfg->wifi_transparency, "on", "off"},
         {"wifi", &cfg->wifi, "on", "off"},
+        {"battery", &cfg->battery, "on", "off"},
+        {"battery_notify_full", &cfg->battery_notify_full, "on", "off"},
+        {"battery_sounds", &cfg->battery_sounds, "on", "off"},
         {"audio", &cfg->audio, "on", "off"},
         {"volume_osd", &cfg->volume_osd, "on", "off"},
         {"audio_transparency", &cfg->audio_transparency, "on", "off"},
@@ -269,6 +313,22 @@ static void load_file(struct palkki_config *cfg, const char *path, int depth, bo
     } numbers[] = {
         {"corner_radius", &cfg->corner_radius},
         {"menu_opacity", &cfg->menu_opacity},
+        {"battery_warn_low", &cfg->battery_warn_low},
+        {"battery_warn_critical", &cfg->battery_warn_critical},
+        {"battery_warn_high", &cfg->battery_warn_high},
+    };
+
+    // sound files, or none
+    struct {
+        const char *key;
+        char *file; // PATH_MAX
+    } sounds[] = {
+        {"battery_sound_low", cfg->battery_sound_low},
+        {"battery_sound_critical", cfg->battery_sound_critical},
+        {"battery_sound_high", cfg->battery_sound_high},
+        {"battery_sound_full", cfg->battery_sound_full},
+        {"battery_sound_plug", cfg->battery_sound_plug},
+        {"battery_sound_unplug", cfg->battery_sound_unplug},
     };
 
     // lines drawn in a colour, or not at all with `none`
@@ -317,6 +377,16 @@ static void load_file(struct palkki_config *cfg, const char *path, int depth, bo
         }
         if (strcmp(key, "include") == 0) {
             parse_include(eq + 1, cfg, path, lineno, depth, underline_set);
+            continue;
+        }
+        bool is_sound = false;
+        for (size_t i = 0; !is_sound && i < sizeof(sounds) / sizeof(sounds[0]); i++) {
+            if (strcmp(key, sounds[i].key) == 0) {
+                is_sound = true; // a path: may have spaces
+                parse_sound(eq + 1, sounds[i].file, key, path, lineno);
+            }
+        }
+        if (is_sound) {
             continue;
         }
         // the value is one word; a # comment may follow it

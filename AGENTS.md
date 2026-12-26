@@ -11,12 +11,15 @@ palkki is two programs in one meson project:
 - `src/`: **palkki**, the taskbar. C23, single-threaded `poll` loop over Wayland, sd-bus,
   libpipewire, inotify and timerfd.
   - `main.c`: Wayland globals, bars (one layer surface per `wl_output`), window list, input,
-    menus, thumbnail, calendar popup, Wi-Fi and audio panels, volume popup, drawing.
+    menus, thumbnail, calendar popup, Wi-Fi and audio panels, battery and volume popups, drawing.
     Most changes land here.
   - `render.c`: software rendering into wl_shm buffers, freetype/fontconfig text with fallbacks.
   - `tray.c`: StatusNotifierWatcher/host and dbusmenu. `portal.c`: the portal's FileChooser.
   - `wifi.c`: NetworkManager on the system bus, and palkki as NM's secret agent. Its icon,
     panel and the keyboard input for the password field are in `main.c`.
+  - `battery.c`: UPower's DisplayDevice on the system bus, and a single battery's percentage from
+    sysfs (UPower's lags); the charger is UPower's OnBattery. Its icon, popup and notifications
+    are in `main.c`.
   - `audio.c`: PipeWire (libpipewire, its `pw_loop` polled from main's loop): devices, apps,
     volumes, defaults. Its icon and panel are in `main.c`.
   - `config.c`: config parsing, `include`, the `matugen` switch. `icons.c`, `apps.c`: icon
