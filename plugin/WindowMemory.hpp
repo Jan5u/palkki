@@ -8,5 +8,6 @@
 namespace WindowMemory {
 void load();
 void onClose(PHLWINDOW window);
-void onOpen(PHLWINDOW window);
+// Whether it placed the window; otherwise it stays where Hyprland put it.
+bool onOpen(PHLWINDOW window);
 } // namespace WindowMemory

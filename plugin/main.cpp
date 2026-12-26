@@ -153,7 +153,9 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         [](PHLWINDOW w) { KeepClear::onWindowOpenEarly(w); });
     static auto openLateListener =
         Event::bus()->m_events.window.openLate.listen([](PHLWINDOW w) {
-        WindowMemory::onOpen(w);
+        // a remembered place is the user's own choice, even hanging off the screen
+        if (!WindowMemory::onOpen(w))
+            KeepClear::fitOnOpen(w);
         KeepClear::onWindowOpen(w);
         Maximize::onWindowOpenLate(w);
     });
