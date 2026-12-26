@@ -21,6 +21,7 @@
 #include "apps.h"
 #include "audio.h"
 #include "battery.h"
+#include "brightness.h"
 #include "calendar.h"
 #include "config.h"
 #include "cursor-shape-v1-client-protocol.h"
@@ -130,7 +131,15 @@ constexpr int32_t AUDIO_SEP_H = 13;     // between sections
 constexpr int32_t AUDIO_MUTE_SIZE = 28; // also the column of app icons and device marks
 constexpr int32_t AUDIO_TRACK_X = AUDIO_PAD + AUDIO_MUTE_SIZE + 14;
 constexpr int32_t AUDIO_TRACK_W = AUDIO_W - AUDIO_PAD - 16 - AUDIO_TRACK_X;
-constexpr int32_t OSD_W = 240; // the volume popup
+constexpr int32_t BRIGHTNESS_SLOT_W = TRAY_SLOT_W; // the sun's cell, left of the speaker
+constexpr int32_t BRIGHTNESS_W = 300;              // the panel
+constexpr int32_t BRIGHTNESS_H = 48;
+constexpr int32_t BRIGHTNESS_PAD = 16;
+constexpr int32_t BRIGHTNESS_PERCENT_W = 44; // room for "100%", right of the track
+constexpr int32_t BRIGHTNESS_TRACK_X = BRIGHTNESS_PAD + TRAY_ICON_SIZE + 14;
+constexpr int32_t BRIGHTNESS_TRACK_W =
+    BRIGHTNESS_W - BRIGHTNESS_PAD - BRIGHTNESS_PERCENT_W - 8 - BRIGHTNESS_TRACK_X;
+constexpr int32_t OSD_W = 240; // the volume and brightness popup
 constexpr int32_t OSD_H = 44;
 constexpr int32_t OSD_MARGIN = 24;    // above the bar
 constexpr int32_t OSD_PERCENT_W = 42; // room for "100%"
@@ -404,12 +413,38 @@ struct audio_panel {
     int drag_percent;
 };
 
-/* The volume popup, shown for a moment when the volume changes: its own layer surface. */
+/* The brightness slider above its icon: an xdg_popup of the bar it was opened from. */
+struct brightness_panel {
+    bool open;
+    struct bar *bar;
+    struct wl_surface *surface;
+    struct xdg_surface *xdg_surface;
+    struct xdg_popup *popup;
+    bool configured;
+    struct palkki_buffer buffers[BUFFER_COUNT];
+    struct surface_blur blur;
+    struct wl_callback *frame; // a drawn frame not shown yet
+    bool dirty;                // changed since: drawn again after it
+    bool closing;              // a press outside it, which the grab sent here; popup_done follows
+    bool hover;                // the pointer is on the slider
+    bool dragging;             // the slider is held: its knob follows the pointer, not the kernel
+    int drag_percent;
+};
+
+/* What the volume and brightness popup shows. */
+enum osd_kind {
+    OSD_OUTPUT, // the default output's volume
+    OSD_INPUT,  // the default input's
+    OSD_BRIGHTNESS,
+};
+
+/* The volume and brightness popup, shown for a moment when either changes: its own layer
+ * surface. */
 struct osd {
     struct wl_surface *surface; // nullptr while hidden
     struct zwlr_layer_surface_v1 *layer_surface;
     bool configured;
-    enum audio_kind kind; // the default output or input
+    enum osd_kind kind;
     struct palkki_buffer buffers[BUFFER_COUNT];
     struct surface_blur blur;
     struct wl_callback *frame; // a drawn frame not shown yet
@@ -529,6 +564,11 @@ struct palkki {
     struct audio_panel audio_panel;
     bool audio_dismissed;                    // likewise, the audio panel
     double audio_scroll;                     // touchpad motion not yet turned into volume
+    struct brightness brightness;            // the backlight, and logind on the system bus
+    bool brightness_ok; // brightness is initialized (`brightness = on` and a backlight)
+    struct brightness_panel brightness_panel;
+    bool brightness_dismissed; // likewise, the brightness panel
+    double brightness_scroll;  // as audio_scroll
     struct osd osd;
     int osd_fd;                              // timerfd: hides the osd
     struct pins pins;                        // apps pinned to the bar, leftmost first
@@ -715,10 +755,19 @@ static int32_t audio_slot_x(struct palkki *p, int32_t bar_width) {
     return wifi_slot_x(p, bar_width) - audio_width(p);
 }
 
-/* Window buttons fill [0, task_area_width) of the bar; tray, audio, Wi-Fi, battery and clock
- * take the rest. */
+/* The brightness icon is left of the speaker, when the screen has a backlight. */
+static int32_t brightness_width(const struct palkki *p) {
+    return p->brightness_ok ? BRIGHTNESS_SLOT_W : 0;
+}
+
+static int32_t brightness_slot_x(struct palkki *p, int32_t bar_width) {
+    return audio_slot_x(p, bar_width) - brightness_width(p);
+}
+
+/* Window buttons fill [0, task_area_width) of the bar; tray, brightness, audio, Wi-Fi, battery
+ * and clock take the rest. */
 static int32_t task_area_width(struct palkki *p, int32_t bar_width) {
-    return audio_slot_x(p, bar_width) - tray_width(p);
+    return brightness_slot_x(p, bar_width) - tray_width(p);
 }
 
 /* The tray item whose cell is under x on bar b, and that cell's left edge. */
@@ -1114,6 +1163,7 @@ static void draw_tray(struct palkki *p, struct canvas *c) {
 static void draw_wifi(struct palkki *p, struct bar *b, struct canvas *c);
 static void draw_battery_slot(struct palkki *p, struct bar *b, struct canvas *c);
 static void draw_audio(struct palkki *p, struct bar *b, struct canvas *c);
+static void draw_brightness(struct palkki *p, struct bar *b, struct canvas *c);
 
 static void draw(struct bar *b, struct canvas *c) {
     struct palkki *p = b->p;
@@ -1123,6 +1173,7 @@ static void draw(struct bar *b, struct canvas *c) {
     }
     draw_toplevels(p, b, c);
     draw_tray(p, c);
+    draw_brightness(p, b, c);
     draw_audio(p, b, c);
     draw_wifi(p, b, c);
     draw_battery_slot(p, b, c);
@@ -1671,8 +1722,8 @@ static void draw_toggle(struct canvas *c, int32_t x, int32_t row_y, const struct
     fill_rect(c, x + s - 1, y, 1, s, color);
 }
 
-/* Menus and the battery popup are translucent like the bar, or as `menu_opacity` says, unless
- * `menu_transparency = off`. */
+/* Menus, the battery popup and the brightness panel are translucent like the bar, or as
+ * `menu_opacity` says, unless `menu_transparency = off`. */
 static uint32_t menu_background(const struct palkki *p) {
     uint32_t bg = p->cfg.background;
     if (p->cfg.menu_opacity >= 0) {
@@ -1768,6 +1819,7 @@ static void calendar_close(struct palkki *p);
 static void wifi_panel_close(struct palkki *p);
 static void battery_popup_close(struct palkki *p);
 static void audio_panel_close(struct palkki *p);
+static void brightness_panel_close(struct palkki *p);
 static void osd_hide(struct palkki *p);
 static void menu_close(struct palkki *p);
 
@@ -1783,6 +1835,7 @@ static bool popup_prepare(struct palkki *p) {
     wifi_panel_close(p);
     battery_popup_close(p);
     audio_panel_close(p);
+    brightness_panel_close(p);
     if (p->menu_request.item != nullptr) {
         tray_item_close_menu(p->menu_request.item); // a tray menu still loading: drop it
         p->menu_request.item = nullptr;
@@ -1796,6 +1849,7 @@ static void menu_open_level(struct palkki *p, int k, struct tray_menu_node *node
         wifi_panel_close(p);
         battery_popup_close(p);
         audio_panel_close(p);
+        brightness_panel_close(p);
     }
     struct menu_level *l = &p->menu.levels[k];
     *l = (struct menu_level){.node = node, .hover = -1};
@@ -3916,17 +3970,18 @@ static bool on_audio_slot(struct palkki *p, const struct bar *b) {
     return p->pointer_x >= x && p->pointer_x < x + audio_width(p);
 }
 
-/* This wl_pointer frame's scrolling, as percent points of volume: up is louder. */
-static int audio_scroll_percent(struct palkki *p) {
+/* This wl_pointer frame's scrolling, as percent points of volume or brightness: up is more. rest
+ * keeps the touchpad motion too small to count yet. */
+static int scroll_percent(const struct palkki *p, double *rest) {
     if (p->axis_discrete != 0) {
         return -p->axis_discrete * AUDIO_STEP;
     }
-    if ((p->axis_value > 0) != (p->audio_scroll > 0)) {
-        p->audio_scroll = 0; // turned around: start over
+    if ((p->axis_value > 0) != (*rest > 0)) {
+        *rest = 0; // turned around: start over
     }
-    p->audio_scroll += p->axis_value;
-    int percent = (int)(p->audio_scroll / AUDIO_SCROLL_STEP);
-    p->audio_scroll -= percent * AUDIO_SCROLL_STEP;
+    *rest += p->axis_value;
+    int percent = (int)(*rest / AUDIO_SCROLL_STEP);
+    *rest -= percent * AUDIO_SCROLL_STEP;
     return -percent;
 }
 
@@ -3984,6 +4039,22 @@ static int32_t audio_draw_percent(struct audio_walk *wk, int32_t x, int32_t sy, 
     return right - w - 10 - x;
 }
 
+/* A slider's track from x, w wide, about the line y = mid, filled up to its knob at percent. */
+static void draw_slider(const struct palkki *p, struct canvas *c, int32_t x, int32_t mid, int32_t w,
+                        int percent, bool hot, uint32_t color) {
+    int32_t at = w * (percent > 100 ? 100 : percent) / 100, r = hot ? 8 : 6;
+    fill_rounded_rect(c, x, mid - 2, w, 4, 2,
+                      mix_color(p->cfg.button | 0xff000000, p->cfg.text, 25));
+    fill_rounded_rect(c, x, mid - 2, at, 4, 2, color);
+    fill_rounded_rect(c, x + at - r, mid - r, 2 * r, 2 * r, r, color);
+}
+
+/* The percentage a slider's track, from track_x and w wide, has at x. */
+static int slider_percent(double x, int32_t track_x, int32_t w) {
+    double at = (x - track_x) / w;
+    return (int)((at < 0 ? 0 : at > 1 ? 1 : at) * 100 + 0.5);
+}
+
 /* A slider row: the mute button, then the track. */
 static void audio_walk_slider(struct audio_walk *wk, const struct audio_node *n) {
     struct palkki *p = wk->p;
@@ -4008,16 +4079,10 @@ static void audio_walk_slider(struct audio_walk *wk, const struct audio_node *n)
     if (audio_walk_item(wk, AUDIO_TRACK_X - 8, y, AUDIO_TRACK_W + 16, AUDIO_SLIDER_H, AT_SLIDER,
                         n->id)) {
         int32_t mid = y - ap->scroll + AUDIO_SLIDER_H / 2;
-        int percent = audio_shown_percent(p, n);
-        int32_t at = AUDIO_TRACK_W * (percent > 100 ? 100 : percent) / 100;
-        uint32_t color = n->mute ? p->cfg.text_dim : p->cfg.accent;
-        fill_rounded_rect(wk->c, AUDIO_TRACK_X, mid - 2, AUDIO_TRACK_W, 4, 2,
-                          mix_color(p->cfg.button | 0xff000000, p->cfg.text, 25));
-        fill_rounded_rect(wk->c, AUDIO_TRACK_X, mid - 2, at, 4, 2, color);
         bool hot =
             ap->drag_id != 0 ? ap->drag_id == n->id : audio_hit_is(ap->hover, AT_SLIDER, n->id);
-        int32_t r = hot ? 8 : 6;
-        fill_rounded_rect(wk->c, AUDIO_TRACK_X + at - r, mid - r, 2 * r, 2 * r, r, color);
+        draw_slider(p, wk->c, AUDIO_TRACK_X, mid, AUDIO_TRACK_W, audio_shown_percent(p, n), hot,
+                    n->mute ? p->cfg.text_dim : p->cfg.accent);
     }
 }
 
@@ -4306,8 +4371,7 @@ static void audio_panel_hover(struct palkki *p, double x, double y) {
  * fast mouse doesn't flood it. */
 static void audio_drag_to(struct palkki *p, double x) {
     struct audio_panel *ap = &p->audio_panel;
-    double at = (x - AUDIO_TRACK_X) / AUDIO_TRACK_W;
-    int percent = (int)((at < 0 ? 0 : at > 1 ? 1 : at) * 100 + 0.5);
+    int percent = slider_percent(x, AUDIO_TRACK_X, AUDIO_TRACK_W);
     if (percent != ap->drag_percent) {
         ap->drag_percent = percent;
         audio_set_volume(&p->audio, ap->drag_id, (float)percent / 100);
@@ -4354,7 +4418,7 @@ static void audio_panel_scroll(struct palkki *p) {
         return;
     }
     if (ap->hover.target == AT_SLIDER) {
-        int percent = audio_scroll_percent(p);
+        int percent = scroll_percent(p, &p->audio_scroll);
         if (percent != 0) {
             audio_step(&p->audio, ap->hover.id, percent);
         }
@@ -4370,12 +4434,211 @@ static void audio_panel_scroll(struct palkki *p) {
     }
 }
 
-/* ---------- volume popup ---------- */
+/* ---------- brightness ---------- */
+/* The sun left of the speaker, and a popup with a slider. */
+
+/* How many of the sun's eight rays are lit: all only at full brightness, one at the least. */
+static int brightness_rays(int percent) {
+    int rays = percent * 8 / 100;
+    return rays < 1 ? 1 : rays;
+}
+
+static void draw_brightness(struct palkki *p, struct bar *b, struct canvas *c) {
+    if (brightness_width(p) == 0) {
+        return;
+    }
+    int32_t x = brightness_slot_x(p, c->width);
+    int32_t y = 1 + PAD;
+    int32_t h = c->height - y - PAD;
+    if (p->brightness_panel.open && p->brightness_panel.bar == b) {
+        fill_rounded_rect(c, x, y, BRIGHTNESS_SLOT_W, h, 4, p->cfg.button_active);
+    }
+    draw_sun(c, x + (BRIGHTNESS_SLOT_W - TRAY_ICON_SIZE) / 2, y + (h - TRAY_ICON_SIZE) / 2,
+             TRAY_ICON_SIZE, brightness_rays(brightness_percent(&p->brightness)), p->cfg.text,
+             wifi_unlit(p));
+}
+
+static bool on_brightness_slot(struct palkki *p, const struct bar *b) {
+    int32_t x = brightness_slot_x(p, (int32_t)b->width);
+    return p->pointer_x >= x && p->pointer_x < x + brightness_width(p);
+}
+
+static const struct wl_callback_listener brightness_frame_listener;
+
+/* Draws the panel, now or once the frame in flight is shown (as audio_panel_draw). */
+static void brightness_panel_draw(struct palkki *p) {
+    struct brightness_panel *bp = &p->brightness_panel;
+    bp->dirty = true;
+    if (!bp->open || !bp->configured || bp->frame != nullptr) {
+        return;
+    }
+    struct palkki_buffer *buf =
+        acquire_free_buffer(bp->buffers, p->shm, BRIGHTNESS_W, BRIGHTNESS_H, nullptr);
+    if (buf == nullptr) {
+        return;
+    }
+    struct canvas c = {.pixels = buf->pixels, .width = BRIGHTNESS_W, .height = BRIGHTNESS_H};
+    uint32_t bg = menu_background(p);
+    fill_rect(&c, 0, 0, c.width, c.height, bg);
+    int percent = bp->dragging ? bp->drag_percent : brightness_percent(&p->brightness);
+    draw_sun(&c, BRIGHTNESS_PAD, (BRIGHTNESS_H - TRAY_ICON_SIZE) / 2, TRAY_ICON_SIZE,
+             brightness_rays(percent), p->cfg.text, wifi_unlit(p));
+    draw_slider(p, &c, BRIGHTNESS_TRACK_X, BRIGHTNESS_H / 2, BRIGHTNESS_TRACK_W, percent,
+                bp->hover || bp->dragging, p->cfg.accent);
+    char text[16];
+    snprintf(text, sizeof(text), "%d%%", percent);
+    int32_t tw = text_width(&p->font, text);
+    draw_text(&c, &p->font, BRIGHTNESS_W - BRIGHTNESS_PAD - tw, 0, BRIGHTNESS_H, tw + 1, text,
+              p->cfg.text);
+    round_corners(&c, p->cfg.corner_radius);
+    surface_blur_update(p, &bp->blur, bp->surface, bg >> 24 != 0xff, BRIGHTNESS_W, BRIGHTNESS_H);
+    bp->frame = wl_surface_frame(bp->surface);
+    wl_callback_add_listener(bp->frame, &brightness_frame_listener, p);
+    surface_present(bp->surface, buf);
+    bp->dirty = false;
+}
+
+static void on_brightness_frame(void *data, struct wl_callback *callback,
+                                [[maybe_unused]] uint32_t time) {
+    struct palkki *p = data;
+    wl_callback_destroy(callback);
+    p->brightness_panel.frame = nullptr;
+    if (p->brightness_panel.dirty) {
+        brightness_panel_draw(p);
+    }
+}
+
+static const struct wl_callback_listener brightness_frame_listener = {.done = on_brightness_frame};
+
+static void brightness_panel_close(struct palkki *p) {
+    struct brightness_panel *bp = &p->brightness_panel;
+    if (!bp->open) {
+        return;
+    }
+    if (p->pointer_surface == bp->surface) {
+        p->pointer_surface = nullptr;
+    }
+    if (p->keyboard_surface == bp->surface) {
+        p->keyboard_surface = nullptr;
+    }
+    surface_blur_destroy(&bp->blur);
+    if (bp->frame != nullptr) {
+        wl_callback_destroy(bp->frame);
+    }
+    xdg_popup_destroy(bp->popup);
+    xdg_surface_destroy(bp->xdg_surface);
+    wl_surface_destroy(bp->surface);
+    for (int i = 0; i < BUFFER_COUNT; i++) {
+        buffer_destroy(&bp->buffers[i]);
+    }
+    *bp = (struct brightness_panel){};
+    schedule_redraw(p);
+}
+
+static void on_brightness_surface_configure(void *data, struct xdg_surface *xdg_surface,
+                                            uint32_t serial) {
+    struct palkki *p = data;
+    xdg_surface_ack_configure(xdg_surface, serial);
+    p->brightness_panel.configured = true;
+    brightness_panel_draw(p);
+}
+
+static const struct xdg_surface_listener brightness_surface_listener = {
+    .configure = on_brightness_surface_configure,
+};
+
+static void on_brightness_popup_configure([[maybe_unused]] void *data,
+                                          [[maybe_unused]] struct xdg_popup *popup,
+                                          [[maybe_unused]] int32_t x, [[maybe_unused]] int32_t y,
+                                          [[maybe_unused]] int32_t width,
+                                          [[maybe_unused]] int32_t height) {}
+
+static void on_brightness_popup_done(void *data, [[maybe_unused]] struct xdg_popup *popup) {
+    struct palkki *p = data;
+    // a click outside closed it: if that was the icon, stay closed (as the calendar does)
+    p->brightness_dismissed = !p->brightness_panel.closing;
+    brightness_panel_close(p);
+}
+
+static void on_brightness_popup_repositioned([[maybe_unused]] void *data,
+                                             [[maybe_unused]] struct xdg_popup *popup,
+                                             [[maybe_unused]] uint32_t token) {}
+
+static const struct xdg_popup_listener brightness_popup_listener = {
+    .configure = on_brightness_popup_configure,
+    .popup_done = on_brightness_popup_done,
+    .repositioned = on_brightness_popup_repositioned,
+};
+
+static void brightness_panel_open(struct palkki *p, struct bar *b, uint32_t serial) {
+    if (!popup_prepare(p)) {
+        return;
+    }
+    calendar_close(p);
+    thumbnail_hide(p);
+    osd_hide(p);
+    struct brightness_panel *bp = &p->brightness_panel;
+    *bp = (struct brightness_panel){.open = true, .bar = b};
+    bp->surface = wl_compositor_create_surface(p->compositor);
+    bp->xdg_surface = xdg_wm_base_get_xdg_surface(p->wm_base, bp->surface);
+    xdg_surface_add_listener(bp->xdg_surface, &brightness_surface_listener, p);
+    struct xdg_positioner *pos = panel_positioner(p, brightness_slot_x(p, (int32_t)b->width),
+                                                  BRIGHTNESS_SLOT_W, BRIGHTNESS_W, BRIGHTNESS_H);
+    bp->popup = xdg_surface_get_popup(bp->xdg_surface, nullptr, pos);
+    xdg_positioner_destroy(pos);
+    xdg_popup_add_listener(bp->popup, &brightness_popup_listener, p);
+    zwlr_layer_surface_v1_get_popup(b->layer_surface, bp->popup);
+    xdg_popup_grab(bp->popup, p->seat, serial);
+    wl_surface_commit(bp->surface); // no buffer yet: attached on configure
+    schedule_redraw(p);             // light the icon
+}
+
+/* Whether x is on the panel's slider: its whole height, and past the track's ends. */
+static bool on_brightness_slider(double x) {
+    return x >= BRIGHTNESS_TRACK_X - 8 && x < BRIGHTNESS_TRACK_X + BRIGHTNESS_TRACK_W + 8;
+}
+
+/* The pointer moved to x in the panel, or left it (x < 0). */
+static void brightness_panel_motion(struct palkki *p, double x) {
+    struct brightness_panel *bp = &p->brightness_panel;
+    bool hover = on_brightness_slider(x);
+    bool changed = hover != bp->hover;
+    bp->hover = hover;
+    if (bp->dragging) {
+        int percent = slider_percent(x, BRIGHTNESS_TRACK_X, BRIGHTNESS_TRACK_W);
+        percent = percent < 1 ? 1 : percent; // as brightness_set
+        if (percent != bp->drag_percent) {
+            bp->drag_percent = percent;
+            brightness_set(&p->brightness, percent);
+            changed = true;
+        }
+    }
+    if (changed) {
+        brightness_panel_draw(p);
+    }
+}
+
+static void brightness_drag_end(struct palkki *p) {
+    if (p->brightness_panel.dragging) {
+        p->brightness_panel.dragging = false;
+        brightness_panel_draw(p);
+    }
+}
+
+/* This wl_pointer frame's scrolling, over the icon or the panel. */
+static void brightness_scroll(struct palkki *p) {
+    int percent = scroll_percent(p, &p->brightness_scroll);
+    if (percent != 0 && !p->brightness_panel.dragging) {
+        brightness_step(&p->brightness, percent);
+    }
+}
+
+/* ---------- volume and brightness popup ---------- */
 /*
  * Shown when the default output's volume or mute changes (media keys, another app, scrolling on
- * the icon) and when the microphone is muted or unmuted, unless the panel is open and shows it
- * already. On the overlay layer, so it is seen over fullscreen windows too, and with an empty
- * input region: clicks go to what is under it.
+ * the icon), when the microphone is muted or unmuted, and when the screen's brightness changes,
+ * unless the panel is open and shows it already. On the overlay layer, so it is seen over
+ * fullscreen windows too, and with an empty input region: clicks go to what is under it.
  */
 
 static void osd_hide(struct palkki *p) {
@@ -4404,10 +4667,13 @@ static void osd_draw(struct palkki *p) {
     if (!osd->configured || osd->frame != nullptr) {
         return;
     }
-    const struct audio_node *n = audio_default(&p->audio, osd->kind);
-    if (n == nullptr) {
-        osd_hide(p);
-        return;
+    const struct audio_node *n = nullptr;
+    if (osd->kind != OSD_BRIGHTNESS) {
+        n = audio_default(&p->audio, osd->kind == OSD_INPUT ? AUDIO_INPUT : AUDIO_OUTPUT);
+        if (n == nullptr) {
+            osd_hide(p);
+            return;
+        }
     }
     struct palkki_buffer *buf = acquire_free_buffer(osd->buffers, p->shm, OSD_W, OSD_H, nullptr);
     if (buf == nullptr) {
@@ -4416,12 +4682,15 @@ static void osd_draw(struct palkki *p) {
     struct canvas c = {.pixels = buf->pixels, .width = OSD_W, .height = OSD_H};
     bool translucent;
     fill_rect(&c, 0, 0, c.width, c.height, audio_panel_bg(p, &translucent));
-    int percent = audio_percent(n);
+    int percent = n != nullptr ? audio_percent(n) : brightness_percent(&p->brightness);
+    bool mute = n != nullptr && n->mute;
     int32_t x = 14, icon = 22, mid = OSD_H / 2;
-    if (osd->kind == AUDIO_INPUT) {
-        draw_mic(&c, x, mid - icon / 2, icon, n->mute, p->cfg.text);
+    if (n == nullptr) {
+        draw_sun(&c, x, mid - icon / 2, icon, brightness_rays(percent), p->cfg.text, wifi_unlit(p));
+    } else if (osd->kind == OSD_INPUT) {
+        draw_mic(&c, x, mid - icon / 2, icon, mute, p->cfg.text);
     } else {
-        draw_speaker(&c, x, mid - icon / 2, icon, audio_level(percent), n->mute, p->cfg.text,
+        draw_speaker(&c, x, mid - icon / 2, icon, audio_level(percent), mute, p->cfg.text,
                      wifi_unlit(p));
     }
     x += icon + 12;
@@ -4429,12 +4698,12 @@ static void osd_draw(struct palkki *p) {
     fill_rounded_rect(&c, x, mid - 3, w, 6, 3,
                       mix_color(p->cfg.button | 0xff000000, p->cfg.text, 25));
     fill_rounded_rect(&c, x, mid - 3, w * (percent > 100 ? 100 : percent) / 100, 6, 3,
-                      n->mute ? p->cfg.text_dim : p->cfg.accent);
+                      mute ? p->cfg.text_dim : p->cfg.accent);
     char text[16];
     snprintf(text, sizeof(text), "%d%%", percent);
     int32_t tw = text_width(&p->font, text);
     draw_text(&c, &p->font, OSD_W - 14 - tw, 0, OSD_H, tw + 1, text,
-              n->mute ? p->cfg.text_dim : p->cfg.text);
+              mute ? p->cfg.text_dim : p->cfg.text);
     round_corners(&c, p->cfg.corner_radius);
     surface_blur_update(p, &osd->blur, osd->surface, translucent, OSD_W, OSD_H);
     osd->frame = wl_surface_frame(osd->surface);
@@ -4473,10 +4742,9 @@ static const struct zwlr_layer_surface_v1_listener osd_layer_listener = {
     .closed = on_osd_layer_closed,
 };
 
-static void on_audio_level(void *data, enum audio_kind kind) {
-    struct palkki *p = data;
+static void osd_show(struct palkki *p, enum osd_kind kind) {
     // without a bar anywhere (`monitors` matches none) palkki shows nothing at all
-    if (!p->cfg.volume_osd || p->audio_panel.open || p->osd_fd < 0 || wl_list_empty(&p->bars)) {
+    if (p->osd_fd < 0 || wl_list_empty(&p->bars)) {
         return;
     }
     struct osd *osd = &p->osd;
@@ -4500,6 +4768,20 @@ static void on_audio_level(void *data, enum audio_kind kind) {
     struct itimerspec its = {
         .it_value = {.tv_sec = OSD_SHOW_MS / 1000, .tv_nsec = OSD_SHOW_MS % 1000 * 1000000L}};
     timerfd_settime(p->osd_fd, 0, &its, nullptr);
+}
+
+/* Hides the popup if it shows the brightness, or else if it shows a volume. */
+static void osd_hide_kind(struct palkki *p, bool brightness) {
+    if ((p->osd.kind == OSD_BRIGHTNESS) == brightness) {
+        osd_hide(p);
+    }
+}
+
+static void on_audio_level(void *data, enum audio_kind kind) {
+    struct palkki *p = data;
+    if (p->cfg.volume_osd && !p->audio_panel.open) {
+        osd_show(p, kind == AUDIO_INPUT ? OSD_INPUT : OSD_OUTPUT);
+    }
 }
 
 static void on_osd_timer(struct palkki *p) {
@@ -4543,11 +4825,44 @@ static void audio_stop(struct palkki *p) {
         return;
     }
     audio_panel_close(p);
-    osd_hide(p);
+    osd_hide_kind(p, false);
     p->audio_dismissed = false;
     audio_finish(&p->audio);
     p->audio_ok = false;
     on_audio_changed(p);
+}
+
+static void on_brightness_changed(void *data) {
+    struct palkki *p = data;
+    schedule_redraw(p);
+    brightness_panel_draw(p);
+    if (p->cfg.brightness_osd && !p->brightness_panel.open) {
+        osd_show(p, OSD_BRIGHTNESS);
+    }
+}
+
+static void brightness_start(struct palkki *p) {
+    if (p->brightness_ok || !p->cfg.brightness) {
+        return;
+    }
+    p->brightness_ok = brightness_init(&p->brightness, on_brightness_changed, p);
+    if (p->brightness_ok) {
+        schedule_redraw(p);
+        update_hover(p); // the window buttons moved
+    }
+}
+
+static void brightness_stop(struct palkki *p) {
+    if (!p->brightness_ok) {
+        return;
+    }
+    brightness_panel_close(p);
+    osd_hide_kind(p, true);
+    p->brightness_dismissed = false;
+    brightness_finish(&p->brightness);
+    p->brightness_ok = false;
+    schedule_redraw(p);
+    update_hover(p);
 }
 
 /* Left click on a pinned app's button when it has no windows: start it. */
@@ -4677,8 +4992,9 @@ static void on_pointer_enter(void *data, [[maybe_unused]] struct wl_pointer *poi
     bool on_wifi = surface != nullptr && surface == p->wifi_panel.surface;
     bool on_battery = surface != nullptr && surface == p->battery_popup.surface;
     bool on_audio = surface != nullptr && surface == p->audio_panel.surface;
+    bool on_brightness = surface != nullptr && surface == p->brightness_panel.surface;
     if (b == nullptr && k < 0 && !on_thumb && !on_calendar && !on_wifi && !on_battery &&
-        !on_audio) {
+        !on_audio && !on_brightness) {
         return;
     }
     if (p->cursor_shape_device != nullptr) {
@@ -4705,6 +5021,10 @@ static void on_pointer_enter(void *data, [[maybe_unused]] struct wl_pointer *poi
     }
     if (on_audio) {
         audio_panel_hover(p, p->pointer_x, p->pointer_y);
+        return;
+    }
+    if (on_brightness) {
+        brightness_panel_motion(p, p->pointer_x);
         return;
     }
     if (on_thumb) {
@@ -4739,6 +5059,11 @@ static void on_pointer_leave(void *data, [[maybe_unused]] struct wl_pointer *poi
         audio_panel_hover(p, -1, -1);
         return;
     }
+    if (surface != nullptr && surface == p->brightness_panel.surface) {
+        brightness_drag_end(p); // likewise
+        brightness_panel_motion(p, -1);
+        return;
+    }
     if (surface != nullptr && surface == p->thumb.surface) {
         hover_changed(p); // hides it, unless the pointer went back onto its button
         return;
@@ -4768,6 +5093,7 @@ static void dismissals_clear(struct palkki *p) {
     p->wifi_dismissed = false;
     p->battery_dismissed = false;
     p->audio_dismissed = false;
+    p->brightness_dismissed = false;
 }
 
 static void on_pointer_motion(void *data, [[maybe_unused]] struct wl_pointer *pointer,
@@ -4795,6 +5121,10 @@ static void on_pointer_motion(void *data, [[maybe_unused]] struct wl_pointer *po
         } else {
             audio_panel_hover(p, p->pointer_x, p->pointer_y);
         }
+        return;
+    }
+    if (p->pointer_surface != nullptr && p->pointer_surface == p->brightness_panel.surface) {
+        brightness_panel_motion(p, p->pointer_x);
         return;
     }
     struct tray_item *pressed = p->tray_press.item;
@@ -4880,6 +5210,7 @@ static void on_pointer_button(void *data, [[maybe_unused]] struct wl_pointer *po
             tray_release(p);
             task_release(p);
             audio_drag_end(p);
+            brightness_drag_end(p);
         }
         return;
     }
@@ -4925,6 +5256,17 @@ static void on_pointer_button(void *data, [[maybe_unused]] struct wl_pointer *po
             p->audio_panel.closing = true; // likewise
         } else if (button == BTN_LEFT) {
             audio_panel_click(p, p->pointer_x, p->pointer_y);
+        }
+        return;
+    }
+    if (p->pointer_surface != nullptr && p->pointer_surface == p->brightness_panel.surface) {
+        if (p->pointer_x < 0 || p->pointer_y < 0 || p->pointer_x >= BRIGHTNESS_W ||
+            p->pointer_y >= BRIGHTNESS_H) {
+            p->brightness_panel.closing = true; // likewise
+        } else if (button == BTN_LEFT && on_brightness_slider(p->pointer_x)) {
+            p->brightness_panel.dragging = true;
+            p->brightness_panel.drag_percent = -1; // so that the press itself sets it
+            brightness_panel_motion(p, p->pointer_x);
         }
         return;
     }
@@ -4994,6 +5336,19 @@ static void on_pointer_button(void *data, [[maybe_unused]] struct wl_pointer *po
             audio_panel_close(p);
         } else if (button == BTN_LEFT && !audio_dismissed) { // this click may have closed it
             audio_panel_open(p, b, serial);
+        }
+        return;
+    }
+    bool brightness_dismissed = p->brightness_dismissed;
+    p->brightness_dismissed = false;
+    if (on_brightness_slot(p, b)) {
+        // as the Wi-Fi icon
+        if ((button == BTN_LEFT || button == BTN_RIGHT) && !brightness_dismissed) {
+            if (p->brightness_panel.open) {
+                brightness_panel_close(p);
+            } else {
+                brightness_panel_open(p, b, serial);
+            }
         }
         return;
     }
@@ -5092,10 +5447,17 @@ static void on_pointer_frame(void *data, [[maybe_unused]] struct wl_pointer *poi
     // over the speaker on a bar it changes the volume
     if ((p->axis_discrete != 0 || p->axis_value != 0) && p->pointer_bar != nullptr &&
         p->pointer_surface == p->pointer_bar->surface && on_audio_slot(p, p->pointer_bar)) {
-        int percent = audio_scroll_percent(p);
+        int percent = scroll_percent(p, &p->audio_scroll);
         if (percent != 0) {
             audio_step(&p->audio, audio_default(&p->audio, AUDIO_OUTPUT)->id, percent);
         }
+    }
+    // and over the sun, or anywhere on its panel, the brightness
+    if ((p->axis_discrete != 0 || p->axis_value != 0) && p->pointer_surface != nullptr &&
+        (p->pointer_surface == p->brightness_panel.surface ||
+         (p->pointer_bar != nullptr && p->pointer_surface == p->pointer_bar->surface &&
+          on_brightness_slot(p, p->pointer_bar)))) {
+        brightness_scroll(p);
     }
     p->axis_value = 0;
     p->axis_discrete = 0;
@@ -5164,13 +5526,20 @@ static void key_repeat_stop(struct palkki *p) {
 
 /* Key keycode (xkb's) pressed or repeating: handed to the panel as a keysym and its text. */
 static void key_act(struct palkki *p, uint32_t keycode) {
-    if (p->xkb_state == nullptr || (!p->wifi_panel.open && !p->audio_panel.open)) {
+    if (p->xkb_state == nullptr ||
+        (!p->wifi_panel.open && !p->audio_panel.open && !p->brightness_panel.open)) {
         return;
     }
     xkb_keysym_t sym = xkb_state_key_get_one_sym(p->xkb_state, keycode);
     if (p->audio_panel.open) {
         if (sym == XKB_KEY_Escape) {
             audio_panel_close(p);
+        }
+        return;
+    }
+    if (p->brightness_panel.open) {
+        if (sym == XKB_KEY_Escape) {
+            brightness_panel_close(p);
         }
         return;
     }
@@ -5561,6 +5930,9 @@ static void bar_destroy(struct bar *b) {
     if (p->audio_panel.bar == b) {
         audio_panel_close(p);
     }
+    if (p->brightness_panel.bar == b) {
+        brightness_panel_close(p);
+    }
     if (p->menu_request.bar == b) {
         p->menu_request.bar = nullptr;
     }
@@ -5936,8 +6308,17 @@ static void on_config_changed(struct palkki *p) {
         audio_stop(p);
     }
     audio_panel_draw(p); // `audio_transparency`
+    if (p->cfg.brightness) {
+        brightness_start(p);
+    } else {
+        brightness_stop(p);
+    }
+    brightness_panel_draw(p);
     if (!p->cfg.volume_osd) {
-        osd_hide(p);
+        osd_hide_kind(p, false);
+    }
+    if (!p->cfg.brightness_osd) {
+        osd_hide_kind(p, true);
     }
     if (p->thumb.surface != nullptr && p->thumb.capture.pixels != nullptr) {
         thumbnail_present(p); // likewise for the thumbnail
@@ -5951,6 +6332,7 @@ static void cleanup(struct palkki *p) {
     wifi_stop(p);
     battery_stop(p);
     audio_stop(p);
+    brightness_stop(p);
     calendar_close(p);
     thumbnail_hide(p);
     struct toplevel *t, *tmp;
@@ -6095,6 +6477,7 @@ int main(void) {
     wifi_start(&p);
     battery_start(&p);
     audio_start(&p);
+    brightness_start(&p);
     p.repeat_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
     p.osd_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
 
@@ -6111,16 +6494,18 @@ int main(void) {
 
     // Own poll loop: wl_display_dispatch() retries poll() on EINTR, so signals would not wake it.
     int ret = PALKKI_OK;
-    struct pollfd fds[9] = {
+    struct pollfd fds[11] = {
         {.fd = wl_display_get_fd(p.display), .events = POLLIN},
         {.fd = p.clock_fd, .events = POLLIN}, // a negative fd is ignored by poll()
         {.fd = -1},                           // D-Bus (tray)
         {.fd = p.config_fd, .events = POLLIN},
         {.fd = -1}, // D-Bus (Wi-Fi), the system bus
         {.fd = p.repeat_fd, .events = POLLIN},
-        {.fd = -1}, // D-Bus (battery), the system bus
+        {.fd = -1},                   // D-Bus (battery), the system bus
         {.fd = -1, .events = POLLIN}, // PipeWire
         {.fd = p.osd_fd, .events = POLLIN},
+        {.fd = -1},                    // D-Bus (brightness), the system bus
+        {.fd = -1, .events = POLLPRI}, // the backlight's sysfs file
     };
     struct pollfd *pfd = &fds[0];
     while (p.running && !quit_requested) {
@@ -6135,6 +6520,9 @@ int main(void) {
         }
         if (p.audio_ok) {
             audio_dispatch(&p.audio);
+        }
+        if (p.brightness_ok && !brightness_dispatch(&p.brightness)) {
+            brightness_stop(&p);
         }
         while (wl_display_prepare_read(p.display) != 0) {
             wl_display_dispatch_pending(p.display);
@@ -6167,7 +6555,17 @@ int main(void) {
             }
         }
         fds[7].fd = p.audio_ok ? audio_fd(&p.audio) : -1;
-        if (poll(fds, 9, timeout) == -1) {
+        fds[9].fd = fds[10].fd = -1;
+        if (p.brightness_ok) {
+            fds[9].fd = brightness_fd(&p.brightness);
+            fds[9].events = brightness_events(&p.brightness);
+            fds[10].fd = brightness_watch_fd(&p.brightness);
+            int t = brightness_timeout_ms(&p.brightness);
+            if (t >= 0 && (timeout < 0 || t < timeout)) {
+                timeout = t;
+            }
+        }
+        if (poll(fds, 11, timeout) == -1) {
             wl_display_cancel_read(p.display);
             if (errno == EINTR) {
                 continue;

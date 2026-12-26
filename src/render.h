@@ -80,6 +80,11 @@ void draw_speaker(struct canvas *c, int32_t x, int32_t y, int32_t size, int leve
 /* A microphone, likewise; muted draws a line across it, with a gap cut around it. */
 void draw_mic(struct canvas *c, int32_t x, int32_t y, int32_t size, bool muted, uint32_t color);
 
+/* A sun in a size x size box at (x, y): its disc in lit, and its eight rays, clockwise from the
+ * top, the first `level` (0-8) in lit and the rest in unlit. */
+void draw_sun(struct canvas *c, int32_t x, int32_t y, int32_t size, int level, uint32_t lit,
+              uint32_t unlit);
+
 /* A refresh symbol (a circular arrow running clockwise) in a size x size box at (x, y), turned
  * clockwise by `turn` (0-1 is a whole turn) about the box's center. */
 void draw_refresh(struct canvas *c, int32_t x, int32_t y, int32_t size, float turn,

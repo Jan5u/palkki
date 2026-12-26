@@ -742,6 +742,28 @@ void draw_speaker(struct canvas *c, int32_t x, int32_t y, int32_t size, int leve
     }
 }
 
+void draw_sun(struct canvas *c, int32_t x, int32_t y, int32_t size, int level, uint32_t lit,
+              uint32_t unlit) {
+    // in a unit box, about its center, y down
+    static const float dir[8][2] = {{0, -1}, {0.7071f, -0.7071f}, {1, 0},  {0.7071f, 0.7071f},
+                                    {0, 1},  {-0.7071f, 0.7071f}, {-1, 0}, {-0.7071f, -0.7071f}};
+    const float disc = 0.19f, from = 0.32f, to = 0.42f, half = 0.042f;
+    float s = (float)size;
+    for (int32_t row = y < 0 ? 0 : y; row < y + size && row < c->height; row++) {
+        uint32_t *line = c->pixels + (size_t)row * (size_t)c->width;
+        for (int32_t col = x < 0 ? 0 : x; col < x + size && col < c->width; col++) {
+            float px = ((float)(col - x) + 0.5f) / s - 0.5f;
+            float py = ((float)(row - y) + 0.5f) / s - 0.5f;
+            cover(&line[col], (sqrtf(px * px + py * py) - disc) * s, lit);
+            for (int i = 0; i < 8; i++) {
+                float d = sd_segment(px, py, dir[i][0] * from, dir[i][1] * from, dir[i][0] * to,
+                                     dir[i][1] * to);
+                cover(&line[col], (d - half) * s, i < level ? lit : unlit);
+            }
+        }
+    }
+}
+
 void draw_mic(struct canvas *c, int32_t x, int32_t y, int32_t size, bool muted, uint32_t color) {
     float s = (float)size;
     for (int32_t row = y < 0 ? 0 : y; row < y + size && row < c->height; row++) {

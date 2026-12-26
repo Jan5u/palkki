@@ -16,7 +16,7 @@ fs = import('fs')
 wayland_client = dependency('wayland-client')
 freetype = dependency('freetype2')
 fontconfig = dependency('fontconfig')
-sdbus = dependency('libsystemd') # tray, Wi-Fi: sd-bus
+sdbus = dependency('libsystemd') # tray, Wi-Fi, battery, brightness: sd-bus
 xkbcommon = dependency('xkbcommon') # the Wi-Fi password field
 # audio; its headers' inline functions warn at our warning level
 libpipewire = dependency('libpipewire-0.3', include_type: 'system')
@@ -75,6 +75,7 @@ palkki = executable(
   'src/wifi.c',
   'src/battery.c',
   'src/audio.c',
+  'src/brightness.c',
   protocol_srcs,
   dependencies: [
     wayland_client,

@@ -15,6 +15,8 @@ to windows that don't draw their own and adds minimize, maximize and window snap
   draw.
 - **Volume** icon and panel (PipeWire): the output and input devices, their volumes, and each
   app's; a popup shows the volume when the media keys change it.
+- **Brightness** icon and slider for a laptop's screen, and a popup that shows the brightness when
+  it changes.
 - **Clock** with a month calendar.
 - **Bar menu** with "Change wallpaper…" and Power (sleep, restart, shut down).
 - **One process, a bar on every monitor** (or the ones you pick).
@@ -65,12 +67,14 @@ clangd picks up `build/compile_commands.json`.
 Dependencies:
 
 - wayland-client, freetype2, fontconfig, libsystemd (sd-bus, for the tray, the portal,
-  NetworkManager and UPower), libxkbcommon (typing in the Wi-Fi password field), libpipewire
+  NetworkManager, UPower and logind), libxkbcommon (typing in the Wi-Fi password field), libpipewire
   (audio)
 - gdk-pixbuf2 (optional): tray icons given by theme name (PNG, and SVG through librsvg's
   loader). Without it, only icons that apps send as pixels show.
 - the Hyprland headers (optional): to build the title bar plugin
 - UPower (optional, at run time): the battery icon
+- brightnessctl (optional, at run time): the brightness keys in `install.sh`'s `hyprland.lua`; the
+  bar's icon doesn't need it
 - pw-play (PipeWire) and sound-theme-freedesktop (optional, at run time): the battery
   notifications' sounds; with ocean-sound-theme, the charger's and the charged battery's come from it
 - meson, ninja, wayland-protocols, wayland-scanner (at build time)
@@ -108,13 +112,13 @@ stderr and keep their default.
 
 | Key | What it colors |
 | --- | --- |
-| `background` | the bar, menus, the calendar, the Wi-Fi panel, the battery popup and the thumbnail (default black); `#rrggbbaa` makes it translucent |
+| `background` | the bar, menus, the calendar, the panels, the battery popup and the thumbnail (default black); `#rrggbbaa` makes it translucent |
 | `border` | a line along the bar's top edge: a color, or `none` (the default) |
-| `accent` | menu check marks, today in the calendar, the Wi-Fi switch, Connect buttons and password field, the battery's fill while plugged in, and the underline unless `underline` is set |
+| `accent` | menu check marks, today in the calendar, the Wi-Fi switch, Connect buttons and password field, the battery's fill while plugged in, the volume and brightness sliders, and the underline unless `underline` is set |
 | `underline` | under the focused window's button: a color, or `none` |
 | `button` | menu separators, the Wi-Fi panel's open row |
 | `button_active` | the hovered menu row or Wi-Fi network, the Wi-Fi panel's buttons |
-| `text` | text, the Wi-Fi signal arcs, the battery icon |
+| `text` | text, the Wi-Fi signal arcs, the battery, speaker and brightness icons |
 | `text_dim` | minimized windows, disabled menu rows, the Wi-Fi panel's and battery popup's second lines |
 
 Window buttons have no background of their own: their icons sit on the bar.
@@ -130,13 +134,13 @@ Hyprland config, and an unset one falls back to it.
 | Key | Values | Default |
 | --- | --- | --- |
 | `blur` | `on`: blur behind a translucent bar (`ext-background-effect-v1`) | `on` |
-| `menu_transparency` | `on`: the tray, window, power and title bar menus and the battery popup follow `background`'s alpha; `off`: opaque | `on` |
+| `menu_transparency` | `on`: the tray, window, power and title bar menus, the battery popup and the brightness panel follow `background`'s alpha; `off`: opaque | `on` |
 | `calendar_transparency` | the same for the calendar | `on` |
 | `wifi_transparency` | the same for the Wi-Fi panel | `on` |
-| `audio_transparency` | the same for the audio panel and the volume popup | `on` |
+| `audio_transparency` | the same for the audio panel and the volume and brightness popups | `on` |
 | `thumbnail_transparency` | the same for the thumbnail's title and frame (the window image stays as it is) | `on` |
 | `menu_opacity` | how opaque translucent menus are, in percent | `background`'s alpha |
-| `corner_radius` | rounds menus, the calendar, the Wi-Fi and audio panels, the battery and volume popups and the thumbnail, in px | `0` |
+| `corner_radius` | rounds menus, the calendar, the Wi-Fi, audio and brightness panels, the battery, volume and brightness popups and the thumbnail, in px | `0` |
 
 A menu often has a window behind it, where the bar has only the wallpaper, so a menu may need
 more opacity than the bar to look the same. Set `corner_radius` to Hyprland's
@@ -167,11 +171,13 @@ layers.
 | `battery_sound_unplug` | the one for unplugging it | Ocean's `power-unplug`, else freedesktop's |
 | `audio` | the speaker icon and its panel, `on` or `off` | `on` |
 | `volume_osd` | the popup showing the volume when it changes, `on` or `off` (needs `audio`) | `on` |
+| `brightness` | the brightness icon and its panel, `on` or `off` | `on` |
+| `brightness_osd` | the popup showing the brightness when it changes, `on` or `off` (needs `brightness`) | `on` |
 | `wallpaper_command` | the shell command "Change wallpaper…" runs, see below; `none` removes the row | swaybg |
 | `matugen` | `on` or `off`, see [Matugen](#matugen) | `off` |
 | `include` | reads another file's settings in place of this line | |
 
-All bars show the same windows, tray, Wi-Fi and battery icons and clock. A monitor plugged in later gets its bar when it
+All bars show the same windows, tray, icons and clock. A monitor plugged in later gets its bar when it
 matches `monitors`, and changing the setting adds or removes bars right away. Thumbnails and
 menus open on the bar that was hovered or clicked. With `windows = monitor`, a window moved to
 another monitor moves to that monitor's bar. A window whose monitor is not known yet shows on
@@ -336,6 +342,21 @@ When the volume changes with the panel closed (media keys bound to `wpctl`, anot
 on the icon), a popup shows it for a moment above the bar of the focused monitor, fullscreen
 windows included. Muting the microphone shows it too. `volume_osd = off` turns the popup off, and
 `audio = off` removes all of this.
+
+### Brightness
+
+On a laptop, a sun left of the speaker shows the screen's brightness: the brighter, the more of its
+rays are lit. Scroll on it to change the brightness, 5% a notch. Left or right click it for a
+slider: drag it, click anywhere on it, or scroll over it; Escape or a click outside closes it.
+palkki doesn't go below 1%, as some screens turn off at 0.
+
+When the brightness changes with the panel closed (the brightness keys, another app, scrolling on
+the icon), a popup shows it for a moment, as for the volume. `brightness_osd = off` turns the popup
+off, and `brightness = off` the icon too.
+
+The brightness is set through logind, so it needs no root or extra group. Only the built-in screen
+is covered: without a backlight in `/sys/class/backlight` there is no icon, and external monitors
+keep their own brightness.
 
 ### Clock and calendar
 

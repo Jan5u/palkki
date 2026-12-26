@@ -96,7 +96,8 @@ command -v pw-play >/dev/null && [[ -d /usr/share/sounds/freedesktop ]] ||
     warn "pw-play or sound-theme-freedesktop not found: battery notifications will be silent (optional)"
 
 if $apps; then
-    for cmd in foot fuzzel dunst awww matugen; do
+    # (brightnessctl: hyprland.lua's brightness keys)
+    for cmd in foot fuzzel dunst awww matugen brightnessctl; do
         command -v "$cmd" >/dev/null || { missing+=("$cmd"); pkgs+=("$cmd"); }
     done
     # what extras/config/foot/foot.ini, fuzzel.ini and dunstrc use
