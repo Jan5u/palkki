@@ -9,11 +9,12 @@
  * `monitors` is `all` or output names separated by spaces or commas; `windows` is `all` (default)
  * or `monitor`; `thumbnails`, `blur`, `calendar_transparency`, `menu_transparency`,
  * `thumbnail_transparency`, `wifi`, `wifi_transparency`, `audio`, `volume_osd`,
- * `audio_transparency`, `battery`, `battery_notify_full` and `battery_sounds` are `on` (default)
- * or `off`; `battery_sound_low`, `battery_sound_critical`, `battery_sound_high`,
- * `battery_sound_full`, `battery_sound_plug` and `battery_sound_unplug` are sound files (paths as
- * `include`'s) or `none`; `corner_radius` (pixels), `battery_warn_low`, `battery_warn_critical`,
- * `battery_warn_high` and `menu_opacity` (percent) are whole numbers from 0 to 100.
+ * `audio_transparency`, `brightness`, `brightness_osd`, `battery`, `battery_notify_full` and
+ * `battery_sounds` are `on` (default) or `off`; `battery_sound_low`, `battery_sound_critical`,
+ * `battery_sound_high`, `battery_sound_full`, `battery_sound_plug` and `battery_sound_unplug` are
+ * sound files (paths as `include`'s) or `none`; `corner_radius` (pixels), `battery_warn_low`,
+ * `battery_warn_critical`, `battery_warn_high` and `menu_opacity` (percent) are whole numbers from
+ * 0 to 100.
  * `wallpaper_command` is a shell command, the rest of the line, that gets the chosen image as "$1"
  * (`none`: no "Change wallpaper…" row). `matugen = on` (default off) reads the matugen colour file
  * `colors` beside the config before the config's own lines, wherever in the config the switch
@@ -103,11 +104,17 @@ struct palkki_config {
     bool audio;
     // a popup shows the volume for a moment when it changes (`volume_osd = on`, the default)
     bool volume_osd;
-    // the audio panel and that popup are as translucent as the bar (`audio_transparency = on`, the
-    // default)
+    // the audio panel and the volume and brightness popups are as translucent as the bar
+    // (`audio_transparency = on`, the default)
     bool audio_transparency;
-    // menus, the battery popup and the window thumbnail likewise (`menu_transparency`,
-    // `thumbnail_transparency`)
+    // the brightness icon, its panel and scrolling it, when the screen has a backlight
+    // (`brightness = on`, the default)
+    bool brightness;
+    // a popup shows the brightness for a moment when it changes (`brightness_osd = on`, the
+    // default)
+    bool brightness_osd;
+    // menus, the battery popup, the brightness panel and the window thumbnail likewise
+    // (`menu_transparency`, `thumbnail_transparency`)
     bool menu_transparency;
     // translucent menus' opacity in percent (`menu_opacity`); -1: background's own alpha
     int menu_opacity;

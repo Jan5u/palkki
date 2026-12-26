@@ -11,7 +11,8 @@ palkki is two programs in one meson project:
 - `src/`: **palkki**, the taskbar. C23, single-threaded `poll` loop over Wayland, sd-bus,
   libpipewire, inotify and timerfd.
   - `main.c`: Wayland globals, bars (one layer surface per `wl_output`), window list, input,
-    menus, thumbnail, calendar popup, Wi-Fi and audio panels, battery and volume popups, drawing.
+    menus, thumbnail, calendar popup, Wi-Fi, audio and brightness panels, battery and volume popups,
+    drawing.
     Most changes land here.
   - `render.c`: software rendering into wl_shm buffers, freetype/fontconfig text with fallbacks.
   - `tray.c`: StatusNotifierWatcher/host and dbusmenu. `portal.c`: the portal's FileChooser.
@@ -22,6 +23,8 @@ palkki is two programs in one meson project:
     are in `main.c`.
   - `audio.c`: PipeWire (libpipewire, its `pw_loop` polled from main's loop): devices, apps,
     volumes, defaults. Its icon and panel are in `main.c`.
+  - `brightness.c`: the built-in screen's backlight: read and watched in sysfs, set through logind
+    on the system bus. Its icon, panel and popup (shared with the volume's) are in `main.c`.
   - `config.c`: config parsing, `include`, the `matugen` switch. `icons.c`, `apps.c`: icon
     theme and .desktop lookup. `pins.c`: pinned apps. `calendar.c`: month grid math.
     `util.c`: paths, string lists, state files.
@@ -169,6 +172,16 @@ session down. Use a nested Hyprland.
 - A Hyprland nested in a window can be driven without uinput, off the user's screen: move its
   window to an unused workspace, `hyprctl output create headless` in it, and send input to that
   output with a small `zwlr_virtual_pointer_v1` client.
+
+### Brightness
+
+- palkki sets the real screen's brightness, nested session or not. Note
+  `/sys/class/backlight/*/brightness` before testing, and put it back afterwards with
+  `busctl call org.freedesktop.login1 /org/freedesktop/login1/session/auto
+  org.freedesktop.login1.Session SetBrightness ssu backlight <device> <value>`. The same call
+  stands in for the brightness keys.
+- To test without a backlight, build a copy of the source with `BACKLIGHT_DIR` pointing at an empty
+  directory.
 
 ### Safety
 
