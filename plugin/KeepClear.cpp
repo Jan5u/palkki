@@ -260,9 +260,9 @@ void KeepClear::onWindowOpen(PHLWINDOW window) {
     }
 }
 
-// Hyprland centres a new floating window in the free area at the size the app picked. Blender's
-// first window is as big as the screen, so its top ended up above the screen, and its title
-// bar, which goes around the window's box, further still: nothing left to drag it by.
+// Hyprland centres a new floating window in the free area at the size the app picked. The top of
+// one as big as the screen ends up above the screen, and its title bar, which goes around the
+// window's box, further still: nothing left to drag it by.
 void KeepClear::fitOnOpen(PHLWINDOW window) {
     if (!validMapped(window) || !window->isFloating() ||
         Fullscreen::controller()->isFullscreen(window) || Maximize::isMaximized(window))
