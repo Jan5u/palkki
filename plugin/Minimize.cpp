@@ -116,19 +116,6 @@ void Minimize::minimize(PHLWINDOW window) {
         });
 }
 
-// A taskbar unminimizes a window right before activating it. Activating a window on a
-// workspace that isn't on screen would switch its monitor to that workspace, hiding everything
-// else there; a taskbar click should only bring that one window up, as on Windows. So the
-// window moves to the workspace its monitor is showing, and the activation finds it there.
-static void bringToVisibleWorkspace(PHLWINDOW window) {
-    if (!validMapped(window) || !window->m_workspace || window->m_workspace->visible())
-        return;
-
-    const auto monitor = window->m_monitor.lock();
-    if (monitor && monitor->m_activeWorkspace)
-        (void)Config::Actions::moveToWorkspace(monitor->m_activeWorkspace, true, window);
-}
-
 // Back on a shown workspace, Hyprland fades the window in where it goes (sliding it over from
 // the hidden workspace's monitor if that's another one). Rise it from the bar instead, the
 // reverse of minimize's drop; with minimize_animation off it's just there.
@@ -162,10 +149,10 @@ static void riseFromBar(PHLWINDOW window) {
 void Minimize::restore(PHLWINDOW window) {
     const auto it =
         std::ranges::find_if(s_minimized, [&](const auto &m) { return m.window == window; });
-    if (it == s_minimized.end()) {
-        bringToVisibleWorkspace(window);
+    // Not minimized: a taskbar unminimizes a window right before activating it, and the activation
+    // switches to the window's workspace if that isn't on screen
+    if (it == s_minimized.end())
         return;
-    }
 
     auto from = it->from.lock();
     const auto into = it->into.lock();
@@ -184,7 +171,9 @@ void Minimize::restore(PHLWINDOW window) {
         }
         if (from) {
             (void)Config::Actions::moveToWorkspace(from, true, window);
-            if (window->m_workspace == from)
+            // on a workspace that isn't on screen the window just waits there: the focus below
+            // switches to it, and the switch's own animation brings the window in
+            if (window->m_workspace == from && from->visible())
                 riseFromBar(window);
         }
     }
