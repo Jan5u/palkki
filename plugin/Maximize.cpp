@@ -53,7 +53,7 @@ static void erase(PHLWINDOW window) {
 
 // the box Hyprland's maximize uses: the floating work area of the window's workspace (the
 // monitor minus bars), with no gaps
-static CBox workArea(PHLWINDOW window) {
+CBox Maximize::workArea(PHLWINDOW window) {
     const auto workspace = window->m_workspace;
     if (!workspace || !workspace->space())
         return {};
@@ -63,7 +63,7 @@ static CBox workArea(PHLWINDOW window) {
 // A floating window's box is its content; the title bar and border go around it, inside
 // the work area.
 static void fill(PHLWINDOW window) {
-    const auto area = workArea(window);
+    const auto area = Maximize::workArea(window);
     if (area.w < 1 || area.h < 1)
         return;
     const auto reserved = window->getFullWindowReservedArea();
@@ -206,6 +206,11 @@ static bool hkUpdateDragWindow(void *thisptr) {
 
 bool Maximize::isMaximized(PHLWINDOW window) { return window && find(window); }
 
+std::optional<Maximize::SSaved> Maximize::saved(PHLWINDOW window) {
+    const auto *m = isMaximized(window) ? find(window) : nullptr;
+    return m ? std::optional{SSaved{m->saved, m->savedArea}} : std::nullopt;
+}
+
 void Maximize::maximize(PHLWINDOW window) {
     if (!validMapped(window))
         return;
@@ -243,19 +248,11 @@ void Maximize::restore(PHLWINDOW window) {
     const auto *m = find(window);
     if (!m)
         return;
-    CBox box = m->saved;
+    const auto box = m->saved;
     const auto savedArea = m->savedArea;
     forget(window);
 
-    // maximized on one monitor and restored on another: the same place on the new one
-    const auto area = workArea(window);
-    if (area.w >= 1 && area.h >= 1 && area != savedArea) {
-        box.translate(area.pos() - savedArea.pos());
-        box.w = std::min(box.w, area.w);
-        box.h = std::min(box.h, area.h);
-        box = Util::clampInto(box, area);
-    }
-    window->layoutTarget()->setPositionGlobal(box);
+    Util::placeWindow(window, Util::carryOver(box, savedArea, workArea(window)));
 }
 
 void Maximize::toggle(PHLWINDOW window) {

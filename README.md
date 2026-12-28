@@ -433,6 +433,7 @@ hl.config({ plugin = { palkki = {
 hl.bind(mainMod .. " + LEFT",  function() hl.plugin.palkki.snap("left") end)
 hl.bind(mainMod .. " + RIGHT", function() hl.plugin.palkki.snap("right") end)
 hl.bind(mainMod .. " + UP",    function() hl.plugin.palkki.snap("maximize") end)
+hl.bind(mainMod .. " + DOWN",  function() hl.plugin.palkki.snap("restore") end)
 ```
 
 ### Title bars
@@ -475,7 +476,11 @@ of the monitor (gaps and bars respected). On an edge shared with another monitor
 32 px wide on each side of the border. A drag snaps on the monitor under the cursor and moves the
 window to that monitor's workspace. Dragging a maximized window by its bar restores it.
 `snap_maximize = false` turns snapping off. From key binds, `hl.plugin.palkki.snap("left")`
-snaps on the window's own monitor or a named one (`snap("left", "DP-3")`).
+snaps on the window's own monitor or a named one (`snap("left", "DP-3")`). Without a name, a window
+already filling that half goes on to the near half of the next monitor that way.
+`hl.plugin.palkki.snap("restore")` puts a maximized or snapped window back where it was, at its
+earlier size, and minimizes any other (a fullscreen one is left alone). A snapped window that was
+moved or resized since counts as any other. One snapped by dragging comes back beside that edge.
 
 While a window is being dragged, the cursor stops at a border between two monitors unless it's
 moving faster than `edge_barrier_speed` px/s (`0` turns that off). Outer edges and locked
