@@ -186,9 +186,9 @@ hl.gesture({
 ---------------------
 
 -- Tapping Super on its own (pressed and released with no other key) opens or closes fuzzel
--- (it has no toggle flag of its own: close it if open, else open it). Apart from Alt+Tab below,
--- everything else is done with the mouse: palkki for windows and power, title bars to move,
--- maximize and close.
+-- (it has no toggle flag of its own: close it if open, else open it). Apart from Alt+Tab and the
+-- workspaces below, everything else is done with the mouse: palkki for windows and power, title
+-- bars to move, maximize and close.
 local toggleMenu = "pkill -x " .. menu .. " || " .. menu
 hl.bind("SUPER + Super_L", hl.dsp.exec_cmd(toggleMenu), { release = true })
 hl.bind("SUPER + Super_R", hl.dsp.exec_cmd(toggleMenu), { release = true })
@@ -210,6 +210,12 @@ local function cyclePrev()
 end
 hl.bind("ALT + Tab",         cycleNext, { repeating = true })
 hl.bind("ALT + SHIFT + Tab", cyclePrev, { repeating = true })
+
+-- Super+1-9 goes to a workspace, Super+Shift+1-9 takes the focused window there
+for i = 1, 9 do
+    hl.bind("SUPER + " .. i,         hl.dsp.focus({ workspace = i }))
+    hl.bind("SUPER + SHIFT + " .. i, hl.dsp.window.move({ workspace = i }))
+end
 
 -- volume, brightness and media keys (wpctl, brightnessctl, playerctl)
 hl.bind("XF86AudioRaiseVolume", hl.dsp.exec_cmd("wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 5%+"), { locked = true, repeating = true })
