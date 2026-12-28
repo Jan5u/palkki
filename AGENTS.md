@@ -25,6 +25,8 @@ palkki is two programs in one meson project:
     volumes, defaults. Its icon and panel are in `main.c`.
   - `brightness.c`: the built-in screen's backlight: read and watched in sysfs, set through logind
     on the system bus. Its icon, panel and popup (shared with the volume's) are in `main.c`.
+  - `hypr.c`: Hyprland's IPC sockets: which workspace each window is on (no Wayland protocol tells),
+    and opening a new one. The workspaces themselves come from ext-workspace, in `main.c`.
   - `config.c`: config parsing, `include`, the `matugen` switch. `icons.c`, `apps.c`: icon
     theme and .desktop lookup. `pins.c`: pinned apps. `calendar.c`: month grid math.
     `util.c`: paths, string lists, state files.
@@ -201,6 +203,10 @@ session down. Use a nested Hyprland.
   don't reach a layer's xdg_popups. That's why the thumbnail is its own layer surface.
 - Popups of a layer surface are blurred only with the `blur_popups` layer rule. Hyprland
   ignores their `ext-background-effect` region.
+- ext-workspace's `coordinates` are empty for a monitor that has a special workspace, so whenever a
+  window is minimized there: sort workspaces by name.
+- When a monitor goes away, its shown workspace moves to another monitor without a new
+  ext-workspace `state`: it still says active.
 - In one `wl_pointer` frame, `axis` arrives before `axis_source`/`axis_discrete`: collect them
   and act on `frame`.
 - With an xdg_popup grab, a click outside the popup is first delivered to the popup (with

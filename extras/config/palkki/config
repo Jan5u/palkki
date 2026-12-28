@@ -36,6 +36,12 @@ monitors = all
 # windows each bar lists: all or monitor (only those on its own monitor)
 windows = all
 
+# of those, only the windows on the current workspace, or on every one: current or all
+window_workspaces = current
+
+# the workspaces' numbers left of the tray: on or off
+workspaces = on
+
 # live preview when hovering a window button: on or off
 thumbnails = on
 

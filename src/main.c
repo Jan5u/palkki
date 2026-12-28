@@ -26,7 +26,10 @@
 #include "config.h"
 #include "cursor-shape-v1-client-protocol.h"
 #include "ext-background-effect-v1-client-protocol.h"
+#include "ext-workspace-v1-client-protocol.h"
+#include "hypr.h"
 #include "hyprland-toplevel-export-v1-client-protocol.h"
+#include "hyprland-toplevel-mapping-v1-client-protocol.h"
 #include "icons.h"
 #include "pins.h"
 #include "portal.h"
@@ -55,6 +58,13 @@ constexpr int32_t CLOCK_PAD = 10;        // horizontal space on each side of the
 
 constexpr int32_t TRAY_ICON_SIZE = 18;
 constexpr int32_t TRAY_SLOT_W = 26; // each tray icon's clickable cell
+constexpr int32_t WORKSPACE_MIN_W = 22; // a workspace's cell: wide enough to click
+constexpr int32_t WORKSPACE_MAX_W = 120;
+constexpr int32_t WORKSPACE_PAD = 6; // on each side of its name
+// where the plugin puts minimized windows (plugin/Minimize.cpp)
+constexpr char MINIMIZED_WORKSPACE[] = "special:minimized";
+constexpr int WORKSPACES_SHOWN = 32;         // per bar
+constexpr double WORKSPACE_SCROLL_STEP = 30; // touchpad px per workspace
 constexpr double DRAG_START = 5;    // px the pointer moves with the button down to start a drag
 
 constexpr int MENU_MAX_DEPTH = 4; // tray menu plus nested submenus
@@ -225,9 +235,33 @@ struct toplevel {
     char *app_id;
     bool activated;
     bool minimized;           // as the compositor reports it (Hyprland never does)
-    bool minimized_by_us;     // palkki minimized it and it hasn't been activated since
+    bool minimized_by_us;     // palkki minimized it and it hasn't been activated since, or it is
+                              // where the plugin keeps minimized windows
     struct app_icon *icon;    // for app_id; nullptr until the app id is known
     struct wl_output *output; // the monitor it is on; nullptr until the compositor says
+    struct hyprland_toplevel_window_mapping_handle_v1 *mapping; // asking for address
+    uint64_t address;                                           // Hyprland's; 0 until known
+    char *workspace; // the workspace it is on, or was minimized from; nullptr if not known
+    bool pinned;     // on every workspace
+};
+
+/* The workspaces of one monitor (Hyprland's groups; the protocol allows several monitors). */
+struct workspace_group {
+    struct wl_list link; // palkki.workspace_groups
+    struct palkki *p;
+    struct ext_workspace_group_handle_v1 *handle;
+    struct wl_output *outputs[CONFIG_MAX_MONITORS];
+    int output_count;
+};
+
+struct workspace {
+    struct wl_list link; // palkki.workspaces
+    struct palkki *p;
+    struct ext_workspace_handle_v1 *handle;
+    char *name;                    // a number, unless the user named it
+    uint32_t state;                // ext_workspace_handle_v1.state bits; hidden: a special one
+    bool state_fresh;              // state was sent since the last done
+    struct workspace_group *group; // nullptr between monitors
 };
 
 /* The blur behind a translucent menu or thumbnail, which can change size and roundness. */
@@ -478,6 +512,14 @@ struct palkki {
     struct zwlr_foreign_toplevel_manager_v1 *toplevel_manager;
     uint32_t toplevel_manager_global; // 0 if the compositor has none
     uint32_t toplevel_manager_version;
+    struct hyprland_toplevel_mapping_manager_v1 *mapping_manager;
+    struct ext_workspace_manager_v1 *workspace_manager;
+    uint32_t workspace_manager_global; // 0 if the compositor has none
+    struct wl_list workspace_groups;   // struct workspace_group
+    struct wl_list workspaces;         // struct workspace, special ones too
+    double workspace_scroll;           // touchpad motion not yet turned into workspaces
+    struct hypr hypr;                  // Hyprland's IPC: the windows' workspaces
+    bool hypr_ok;
     struct hyprland_toplevel_export_manager_v1 *export_manager;
     struct wp_cursor_shape_manager_v1 *cursor_shape_manager;
     struct ext_background_effect_manager_v1 *background_effect_manager; // nullptr if none
@@ -764,18 +806,217 @@ static int32_t brightness_slot_x(struct palkki *p, int32_t bar_width) {
     return audio_slot_x(p, bar_width) - brightness_width(p);
 }
 
-/* Window buttons fill [0, task_area_width) of the bar; tray, brightness, audio, Wi-Fi, battery
- * and clock take the rest. */
-static int32_t task_area_width(struct palkki *p, int32_t bar_width) {
-    return brightness_slot_x(p, bar_width) - tray_width(p);
+/* The left edge of the first tray icon's cell. */
+static int32_t tray_x(struct palkki *p, int32_t bar_width) {
+    return brightness_slot_x(p, bar_width) - tray_width(p) + PAD;
 }
+
+/* ---------- workspaces ---------- */
+/*
+ * The numbers between the window buttons and the tray: the workspaces that exist on the bar's
+ * monitor, from ext-workspace, then a "+" that opens a new one. Hyprland makes a workspace when it
+ * is first shown and removes it once it is empty and left. The special ones ("hidden" in the
+ * protocol), where the plugin keeps minimized windows, aren't shown.
+ */
+
+/* The workspace's number, 0 if it has a name instead. */
+static uint32_t workspace_number(const char *name) {
+    if (name == nullptr || name[0] == '\0' || name[strspn(name, "0123456789")] != '\0') {
+        return 0;
+    }
+    unsigned long n = strtoul(name, nullptr, 10);
+    return n > INT32_MAX ? 0 : (uint32_t)n;
+}
+
+static bool workspace_is_active(const struct workspace *ws) {
+    return (ws->state & EXT_WORKSPACE_HANDLE_V1_STATE_ACTIVE) != 0;
+}
+
+/* The workspace with this name, special ones aside. */
+static struct workspace *workspace_find(const struct palkki *p, const char *name) {
+    struct workspace *ws;
+    wl_list_for_each(ws, &p->workspaces, link) {
+        if ((ws->state & EXT_WORKSPACE_HANDLE_V1_STATE_HIDDEN) == 0 && ws->name != nullptr &&
+            strcmp(ws->name, name) == 0) {
+            return ws;
+        }
+    }
+    return nullptr;
+}
+
+static bool workspace_on_bar(const struct workspace *ws, const struct bar *b) {
+    if (ws->group == nullptr || ws->name == nullptr ||
+        (ws->state & EXT_WORKSPACE_HANDLE_V1_STATE_HIDDEN) != 0) {
+        return false;
+    }
+    for (int i = 0; i < ws->group->output_count; i++) {
+        if (ws->group->outputs[i] == b->output->wl_output) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Bar b's workspaces: the numbered ones in order, then the named ones. Sorted by the names, not
+ * the protocol's coordinates: Hyprland sends those empty for a monitor that has a special
+ * workspace too, so whenever a window is minimized there.
+ */
+static int bar_workspaces(const struct palkki *p, const struct bar *b,
+                          struct workspace *out[WORKSPACES_SHOWN]) {
+    int n = 0;
+    struct workspace *ws;
+    wl_list_for_each(ws, &p->workspaces, link) {
+        if (n == WORKSPACES_SHOWN || !workspace_on_bar(ws, b)) {
+            continue;
+        }
+        uint32_t key = workspace_number(ws->name) - 1; // a named one's 0 wraps: last
+        int i = n++;
+        for (; i > 0 && workspace_number(out[i - 1]->name) - 1 > key; i--) {
+            out[i] = out[i - 1];
+        }
+        out[i] = ws;
+    }
+    return n;
+}
+
+static int32_t workspace_width(struct palkki *p, const struct workspace *ws) {
+    int32_t w = text_width(&p->font, ws->name) + 2 * WORKSPACE_PAD;
+    return w < WORKSPACE_MIN_W ? WORKSPACE_MIN_W : w > WORKSPACE_MAX_W ? WORKSPACE_MAX_W : w;
+}
+
+/* All of them, the "+" (only Hyprland's IPC can open a new one) and the gap before them. */
+static int32_t workspaces_width(struct palkki *p, const struct bar *b) {
+    struct workspace *shown[WORKSPACES_SHOWN];
+    int n = p->cfg.workspaces ? bar_workspaces(p, b, shown) : 0;
+    if (n == 0) {
+        return 0;
+    }
+    int32_t w = PAD + (p->hypr_ok ? WORKSPACE_MIN_W : 0);
+    for (int i = 0; i < n; i++) {
+        w += workspace_width(p, shown[i]);
+    }
+    return w;
+}
+
+/* Window buttons fill [0, task_area_width) of the bar; workspaces, tray, brightness, audio, Wi-Fi,
+ * battery and clock take the rest. */
+static int32_t task_area_width(struct palkki *p, const struct bar *b) {
+    return tray_x(p, (int32_t)b->width) - PAD - workspaces_width(p, b);
+}
+
+/* Whether x on bar b is on the workspaces; *ws is the one there, nullptr for the "+". */
+static bool workspace_at(struct palkki *p, const struct bar *b, double x, struct workspace **ws) {
+    int32_t width = workspaces_width(p, b);
+    int32_t left = task_area_width(p, b) + PAD;
+    if (width == 0 || x < left || x >= left + width - PAD) {
+        return false;
+    }
+    struct workspace *shown[WORKSPACES_SHOWN];
+    int n = bar_workspaces(p, b, shown);
+    *ws = nullptr;
+    for (int i = 0; i < n && *ws == nullptr; i++) {
+        left += workspace_width(p, shown[i]);
+        if (x < left) {
+            *ws = shown[i];
+        }
+    }
+    return true;
+}
+
+static void workspace_activate(struct palkki *p, struct workspace *ws) {
+    if (!workspace_is_active(ws)) {
+        ext_workspace_handle_v1_activate(ws->handle);
+        ext_workspace_manager_v1_commit(p->workspace_manager);
+    }
+}
+
+/* Whether a window is on the workspace with this name, or was minimized from it. */
+static bool workspace_has_windows(const struct palkki *p, const char *name) {
+    struct toplevel *t;
+    wl_list_for_each(t, &p->toplevels, link) {
+        if (!t->pinned && t->workspace != nullptr && strcmp(t->workspace, name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The "+": shows the first unused number on bar b's monitor. An empty workspace is as good as a
+ * new one, and would be gone once left: from there it does nothing. */
+static void workspace_open_new(struct palkki *p, const struct bar *b) {
+    struct workspace *shown[WORKSPACES_SHOWN];
+    int n = bar_workspaces(p, b, shown);
+    for (int i = 0; i < n; i++) {
+        if (workspace_is_active(shown[i]) && !workspace_has_windows(p, shown[i]->name)) {
+            return;
+        }
+    }
+    char name[16], lua[256];
+    int number = 1;
+    for (;; number++) {
+        snprintf(name, sizeof(name), "%d", number);
+        // a number no workspace has now can still be where a minimized window came from
+        if (workspace_find(p, name) == nullptr && !workspace_has_windows(p, name)) {
+            break;
+        }
+    }
+    const char *monitor = b->output->name;
+    if (monitor != nullptr && strpbrk(monitor, "\"\\") == nullptr) {
+        // a new workspace opens on the focused monitor, which needn't be the clicked one
+        snprintf(lua, sizeof(lua), "hl.dsp.focus({ monitor = \"%s\" })", monitor);
+        hypr_dispatch(&p->hypr, lua);
+    }
+    snprintf(lua, sizeof(lua), "hl.dsp.focus({ workspace = %d, on_current_monitor = true })",
+             number);
+    hypr_dispatch(&p->hypr, lua);
+}
+
+/* Scrolling over the workspaces: down is the next one, stopping at both ends. A wheel moves by
+ * notches, a touchpad by distance. */
+static void workspaces_scroll(struct palkki *p, const struct bar *b) {
+    int delta = p->axis_discrete;
+    if (delta == 0) {
+        if ((p->axis_value > 0) != (p->workspace_scroll > 0)) {
+            p->workspace_scroll = 0; // turned around: start over
+        }
+        p->workspace_scroll += p->axis_value;
+        delta = (int)(p->workspace_scroll / WORKSPACE_SCROLL_STEP);
+        p->workspace_scroll -= delta * WORKSPACE_SCROLL_STEP;
+    }
+    struct workspace *shown[WORKSPACES_SHOWN];
+    int n = bar_workspaces(p, b, shown);
+    for (int i = 0; i < n && delta != 0; i++) {
+        if (workspace_is_active(shown[i])) {
+            int to = i + delta;
+            workspace_activate(p, shown[to < 0 ? 0 : to >= n ? n - 1 : to]);
+            return;
+        }
+    }
+}
+
+/*
+ * Whether window t's workspace is being shown (`window_workspaces = current`). A window that can't
+ * be placed counts as shown, so none goes missing: one whose workspace isn't known (minimized
+ * before palkki started) or is a special one, and one minimized from a workspace that is gone,
+ * which the plugin restores to the current one.
+ */
+static bool workspace_shows(const struct palkki *p, const struct toplevel *t) {
+    if (!p->cfg.current_workspace || !p->hypr_ok || t->pinned || t->workspace == nullptr) {
+        return true;
+    }
+    const struct workspace *ws = workspace_find(p, t->workspace);
+    return ws == nullptr || workspace_is_active(ws);
+}
+
+/* ---------- tray and window buttons ---------- */
 
 /* The tray item whose cell is under x on bar b, and that cell's left edge. */
 static struct tray_item *tray_item_at(struct palkki *p, struct bar *b, double x, int32_t *cell_x) {
     if (!p->tray_ok || b == nullptr) {
         return nullptr;
     }
-    int32_t left = task_area_width(p, (int32_t)b->width) + PAD;
+    int32_t left = tray_x(p, (int32_t)b->width);
     struct tray_item *item;
     wl_list_for_each(item, &p->tray.items, link) {
         if (!tray_item_visible(item)) {
@@ -799,7 +1040,7 @@ static void tray_drag_motion(struct palkki *p) {
     if (b == nullptr) {
         return;
     }
-    int32_t left = task_area_width(p, (int32_t)b->width) + PAD;
+    int32_t left = tray_x(p, (int32_t)b->width);
     int32_t n = 0, from = -1;
     struct tray_item *item;
     wl_list_for_each(item, &p->tray.items, link) {
@@ -835,10 +1076,12 @@ static void tray_drag_motion(struct palkki *p) {
 
 /*
  * Whether bar b shows window t: with `windows = monitor` only the windows on its monitor,
- * plus any whose monitor is not known yet, so no window goes missing from every bar.
+ * plus any whose monitor is not known yet, so no window goes missing from every bar. With
+ * `window_workspaces = current`, of those only the ones on a workspace being shown.
  */
 static bool bar_shows(const struct palkki *p, const struct bar *b, const struct toplevel *t) {
-    return p->cfg.all_windows || t->output == nullptr || t->output == b->output->wl_output;
+    return (p->cfg.all_windows || t->output == nullptr || t->output == b->output->wl_output) &&
+           workspace_shows(p, t);
 }
 
 /* One button of the task area: a window, or a pinned app without windows (t == nullptr). */
@@ -894,7 +1137,7 @@ static bool slot_at(struct palkki *p, struct bar *b, double x, struct slot *slot
     size_t count = bar_slots(p, b, &slots);
     bool found = false;
     if (count > 0) {
-        int32_t w = button_width(task_area_width(p, (int32_t)b->width), (int32_t)count);
+        int32_t w = button_width(task_area_width(p, b), (int32_t)count);
         int32_t left = PAD;
         for (size_t i = 0; i < count && !found; i++, left += w) {
             if (x >= left && x < left + w) {
@@ -983,7 +1226,7 @@ static void task_drag_motion(struct palkki *p) {
         free(slots);
         return;
     }
-    int32_t w = button_width(task_area_width(p, (int32_t)b->width), (int32_t)count);
+    int32_t w = button_width(task_area_width(p, b), (int32_t)count);
     int to = p->pointer_x < PAD ? 0 : (int)((p->pointer_x - PAD) / w);
     if (to >= (int)count) {
         to = (int)count - 1;
@@ -1078,7 +1321,7 @@ static void draw_toplevels(struct palkki *p, struct bar *b, struct canvas *c) {
     if (count == 0) {
         return;
     }
-    int32_t w = button_width(task_area_width(p, c->width), (int32_t)count);
+    int32_t w = button_width(task_area_width(p, b), (int32_t)count);
     int32_t y = 1 + PAD; // below the 1px top border
     int32_t h = c->height - y - PAD;
 
@@ -1137,11 +1380,39 @@ static void draw_clock(struct palkki *p, struct canvas *c) {
                        date_text, p->cfg.text);
 }
 
+static void draw_workspaces(struct palkki *p, struct bar *b, struct canvas *c) {
+    if (workspaces_width(p, b) == 0) {
+        return;
+    }
+    struct workspace *shown[WORKSPACES_SHOWN];
+    int n = bar_workspaces(p, b, shown);
+    int32_t x = task_area_width(p, b) + PAD;
+    int32_t y = 1 + PAD;
+    int32_t h = c->height - y - PAD;
+    for (int i = 0; i < n; i++) {
+        int32_t w = workspace_width(p, shown[i]);
+        bool active = workspace_is_active(shown[i]);
+        bool urgent = (shown[i]->state & EXT_WORKSPACE_HANDLE_V1_STATE_URGENT) != 0;
+        if (active && p->cfg.show_underline) {
+            fill_rect(c, x, y + h - INDICATOR_H, w, INDICATOR_H, p->cfg.underline);
+        }
+        draw_text_centered(c, &p->font, x, y, w, h - INDICATOR_H, shown[i]->name,
+                           active   ? p->cfg.text
+                           : urgent ? p->cfg.accent
+                                    : p->cfg.text_dim);
+        x += w;
+    }
+    if (p->hypr_ok) {
+        draw_text_centered(c, &p->font, x, y, WORKSPACE_MIN_W, h - INDICATOR_H, "+",
+                           p->cfg.text_dim);
+    }
+}
+
 static void draw_tray(struct palkki *p, struct canvas *c) {
     if (!p->tray_ok) {
         return;
     }
-    int32_t x = task_area_width(p, c->width) + PAD;
+    int32_t x = tray_x(p, c->width);
     int32_t y = 1 + PAD;
     int32_t h = c->height - y - PAD;
     struct tray_item *item;
@@ -1172,6 +1443,7 @@ static void draw(struct bar *b, struct canvas *c) {
         fill_rect(c, 0, 0, c->width, 1, p->cfg.border);
     }
     draw_toplevels(p, b, c);
+    draw_workspaces(p, b, c);
     draw_tray(p, c);
     draw_brightness(p, b, c);
     draw_audio(p, b, c);
@@ -5352,6 +5624,15 @@ static void on_pointer_button(void *data, [[maybe_unused]] struct wl_pointer *po
         }
         return;
     }
+    struct workspace *ws;
+    if (button == BTN_LEFT && workspace_at(p, b, p->pointer_x, &ws)) {
+        if (ws != nullptr) {
+            workspace_activate(p, ws);
+        } else {
+            workspace_open_new(p, b);
+        }
+        return;
+    }
     int32_t x, w;
     struct slot slot;
     bool power_dismissed = p->power_menu_dismissed;
@@ -5458,6 +5739,13 @@ static void on_pointer_frame(void *data, [[maybe_unused]] struct wl_pointer *poi
          (p->pointer_bar != nullptr && p->pointer_surface == p->pointer_bar->surface &&
           on_brightness_slot(p, p->pointer_bar)))) {
         brightness_scroll(p);
+    }
+    // over the workspaces' numbers it switches between them
+    struct workspace *ws;
+    if ((p->axis_discrete != 0 || p->axis_value != 0) && p->pointer_bar != nullptr &&
+        p->pointer_surface == p->pointer_bar->surface &&
+        workspace_at(p, p->pointer_bar, p->pointer_x, &ws)) {
+        workspaces_scroll(p, p->pointer_bar);
     }
     p->axis_value = 0;
     p->axis_discrete = 0;
@@ -5725,7 +6013,11 @@ static void toplevel_destroy(struct toplevel *t) {
         task_press_cancel(t->p); // its button is gone: no click, no more drag
         schedule_redraw(t->p);
     }
+    if (t->mapping != nullptr) {
+        hyprland_toplevel_window_mapping_handle_v1_destroy(t->mapping);
+    }
     zwlr_foreign_toplevel_handle_v1_destroy(t->handle);
+    free(t->workspace);
     free(t->title);
     free(t->app_id);
     free(t);
@@ -5837,6 +6129,59 @@ static const struct zwlr_foreign_toplevel_handle_v1_listener toplevel_listener =
     .parent = on_toplevel_parent,
 };
 
+static void toplevel_mapped(struct toplevel *t, uint64_t address) {
+    hyprland_toplevel_window_mapping_handle_v1_destroy(t->mapping);
+    t->mapping = nullptr;
+    t->address = address;
+    t->p->hypr.stale = true; // the window may have been in the last answer, not known as this one
+}
+
+static void
+on_mapping_address(void *data,
+                   [[maybe_unused]] struct hyprland_toplevel_window_mapping_handle_v1 *mapping,
+                   uint32_t hi, uint32_t lo) {
+    toplevel_mapped(data, (uint64_t)hi << 32 | lo);
+}
+
+static void
+on_mapping_failed(void *data,
+                  [[maybe_unused]] struct hyprland_toplevel_window_mapping_handle_v1 *mapping) {
+    toplevel_mapped(data, 0);
+}
+
+static const struct hyprland_toplevel_window_mapping_handle_v1_listener mapping_listener = {
+    .window_address = on_mapping_address,
+    .failed = on_mapping_failed,
+};
+
+/* Asks Hyprland which workspace each window is on, after its events said that may have changed. */
+static void toplevels_update_workspaces(struct palkki *p) {
+    struct hypr_client *clients = nullptr;
+    size_t count = 0;
+    if (!hypr_clients(&p->hypr, &clients, &count)) {
+        return;
+    }
+    struct toplevel *t;
+    wl_list_for_each(t, &p->toplevels, link) {
+        for (size_t i = 0; i < count && t->address != 0; i++) {
+            if (clients[i].address != t->address) {
+                continue;
+            }
+            t->pinned = clients[i].pinned;
+            // minimized: it still belongs to the workspace it left. This also tells of windows
+            // minimized by their title bar, or before palkki started
+            t->minimized_by_us = strcmp(clients[i].workspace, MINIMIZED_WORKSPACE) == 0;
+            if (!t->minimized_by_us) {
+                replace_str(&t->workspace, clients[i].workspace);
+            }
+            break;
+        }
+    }
+    free(clients);
+    schedule_redraw(p);
+    update_hover(p);
+}
+
 static void on_manager_toplevel(void *data,
                                 [[maybe_unused]] struct zwlr_foreign_toplevel_manager_v1 *manager,
                                 struct zwlr_foreign_toplevel_handle_v1 *handle) {
@@ -5850,6 +6195,11 @@ static void on_manager_toplevel(void *data,
     t->handle = handle;
     wl_list_insert(p->toplevels.prev, &t->link); // append: keep creation order
     zwlr_foreign_toplevel_handle_v1_add_listener(handle, &toplevel_listener, t);
+    if (p->mapping_manager != nullptr && p->hypr_ok) {
+        t->mapping = hyprland_toplevel_mapping_manager_v1_get_window_for_toplevel_wlr(
+            p->mapping_manager, handle);
+        hyprland_toplevel_window_mapping_handle_v1_add_listener(t->mapping, &mapping_listener, t);
+    }
 }
 
 static void on_manager_finished(void *data, struct zwlr_foreign_toplevel_manager_v1 *manager) {
@@ -5986,6 +6336,191 @@ static void bars_update(struct palkki *p) {
     }
 }
 
+/* ---------- workspace events ---------- */
+/* Changes are drawn at the manager's done, which follows every batch of them. */
+
+static void workspace_destroy(struct workspace *ws) {
+    ext_workspace_handle_v1_destroy(ws->handle);
+    wl_list_remove(&ws->link);
+    free(ws->name);
+    free(ws);
+}
+
+static void workspace_group_destroy(struct workspace_group *g) {
+    struct workspace *ws;
+    wl_list_for_each(ws, &g->p->workspaces, link) {
+        if (ws->group == g) {
+            ws->group = nullptr;
+        }
+    }
+    ext_workspace_group_handle_v1_destroy(g->handle);
+    wl_list_remove(&g->link);
+    free(g);
+}
+
+static void on_workspace_id([[maybe_unused]] void *data,
+                            [[maybe_unused]] struct ext_workspace_handle_v1 *handle,
+                            [[maybe_unused]] const char *id) {}
+
+static void on_workspace_name(void *data, [[maybe_unused]] struct ext_workspace_handle_v1 *handle,
+                              const char *name) {
+    struct workspace *ws = data;
+    replace_str(&ws->name, name);
+}
+
+static void on_workspace_coordinates([[maybe_unused]] void *data,
+                                     [[maybe_unused]] struct ext_workspace_handle_v1 *handle,
+                                     [[maybe_unused]] struct wl_array *coordinates) {}
+
+static void on_workspace_state(void *data, [[maybe_unused]] struct ext_workspace_handle_v1 *handle,
+                               uint32_t state) {
+    struct workspace *ws = data;
+    ws->state = state;
+    ws->state_fresh = true;
+}
+
+static void on_workspace_capabilities([[maybe_unused]] void *data,
+                                      [[maybe_unused]] struct ext_workspace_handle_v1 *handle,
+                                      [[maybe_unused]] uint32_t capabilities) {}
+
+static void on_workspace_removed(void *data,
+                                 [[maybe_unused]] struct ext_workspace_handle_v1 *handle) {
+    workspace_destroy(data);
+}
+
+static const struct ext_workspace_handle_v1_listener workspace_listener = {
+    .id = on_workspace_id,
+    .name = on_workspace_name,
+    .coordinates = on_workspace_coordinates,
+    .state = on_workspace_state,
+    .capabilities = on_workspace_capabilities,
+    .removed = on_workspace_removed,
+};
+
+static void on_group_capabilities([[maybe_unused]] void *data,
+                                  [[maybe_unused]] struct ext_workspace_group_handle_v1 *handle,
+                                  [[maybe_unused]] uint32_t capabilities) {}
+
+static void workspace_group_drop_output(struct workspace_group *g, struct wl_output *output) {
+    for (int i = 0; i < g->output_count; i++) {
+        if (g->outputs[i] == output) {
+            g->outputs[i--] = g->outputs[--g->output_count];
+        }
+    }
+}
+
+static void on_group_output_enter(void *data,
+                                  [[maybe_unused]] struct ext_workspace_group_handle_v1 *handle,
+                                  struct wl_output *output) {
+    struct workspace_group *g = data;
+    workspace_group_drop_output(g, output); // listed once, even if it is announced twice
+    if (output != nullptr && g->output_count < CONFIG_MAX_MONITORS) {
+        g->outputs[g->output_count++] = output;
+    }
+}
+
+static void on_group_output_leave(void *data,
+                                  [[maybe_unused]] struct ext_workspace_group_handle_v1 *handle,
+                                  struct wl_output *output) {
+    workspace_group_drop_output(data, output);
+}
+
+static void on_group_workspace_enter(void *data,
+                                     [[maybe_unused]] struct ext_workspace_group_handle_v1 *handle,
+                                     struct ext_workspace_handle_v1 *workspace) {
+    struct workspace *ws =
+        workspace != nullptr ? ext_workspace_handle_v1_get_user_data(workspace) : nullptr;
+    if (ws == nullptr) {
+        return;
+    }
+    // The shown workspace of an unplugged monitor moves behind another monitor's, but Hyprland
+    // doesn't send that it is no longer active
+    struct workspace *other;
+    wl_list_for_each(other, &ws->p->workspaces, link) {
+        if (other != ws && other->group == data && workspace_is_active(other) &&
+            (other->state & EXT_WORKSPACE_HANDLE_V1_STATE_HIDDEN) == 0 && !ws->state_fresh) {
+            ws->state &= ~(uint32_t)EXT_WORKSPACE_HANDLE_V1_STATE_ACTIVE;
+        }
+    }
+    ws->group = data;
+}
+
+static void on_group_workspace_leave(void *data,
+                                     [[maybe_unused]] struct ext_workspace_group_handle_v1 *handle,
+                                     struct ext_workspace_handle_v1 *workspace) {
+    struct workspace *ws =
+        workspace != nullptr ? ext_workspace_handle_v1_get_user_data(workspace) : nullptr;
+    if (ws != nullptr && ws->group == data) {
+        ws->group = nullptr;
+    }
+}
+
+static void on_group_removed(void *data,
+                             [[maybe_unused]] struct ext_workspace_group_handle_v1 *handle) {
+    workspace_group_destroy(data);
+}
+
+static const struct ext_workspace_group_handle_v1_listener workspace_group_listener = {
+    .capabilities = on_group_capabilities,
+    .output_enter = on_group_output_enter,
+    .output_leave = on_group_output_leave,
+    .workspace_enter = on_group_workspace_enter,
+    .workspace_leave = on_group_workspace_leave,
+    .removed = on_group_removed,
+};
+
+static void on_manager_workspace_group(void *data,
+                                       [[maybe_unused]] struct ext_workspace_manager_v1 *manager,
+                                       struct ext_workspace_group_handle_v1 *handle) {
+    struct palkki *p = data;
+    struct workspace_group *g = calloc(1, sizeof(*g));
+    if (g == nullptr) {
+        ext_workspace_group_handle_v1_destroy(handle);
+        return;
+    }
+    g->p = p;
+    g->handle = handle;
+    wl_list_insert(p->workspace_groups.prev, &g->link);
+    ext_workspace_group_handle_v1_add_listener(handle, &workspace_group_listener, g);
+}
+
+static void on_manager_workspace(void *data,
+                                 [[maybe_unused]] struct ext_workspace_manager_v1 *manager,
+                                 struct ext_workspace_handle_v1 *handle) {
+    struct palkki *p = data;
+    struct workspace *ws = calloc(1, sizeof(*ws));
+    if (ws == nullptr) {
+        ext_workspace_handle_v1_destroy(handle);
+        return;
+    }
+    ws->p = p;
+    ws->handle = handle;
+    wl_list_insert(p->workspaces.prev, &ws->link);
+    ext_workspace_handle_v1_add_listener(handle, &workspace_listener, ws);
+}
+
+static void on_workspaces_done(void *data,
+                               [[maybe_unused]] struct ext_workspace_manager_v1 *manager) {
+    struct palkki *p = data;
+    struct workspace *ws;
+    wl_list_for_each(ws, &p->workspaces, link) { ws->state_fresh = false; }
+    schedule_redraw(p);
+    update_hover(p); // other windows' buttons may be under the pointer now
+}
+
+static void on_workspaces_finished(void *data, struct ext_workspace_manager_v1 *manager) {
+    struct palkki *p = data;
+    ext_workspace_manager_v1_destroy(manager);
+    p->workspace_manager = nullptr;
+}
+
+static const struct ext_workspace_manager_v1_listener workspace_manager_listener = {
+    .workspace_group = on_manager_workspace_group,
+    .workspace = on_manager_workspace,
+    .done = on_workspaces_done,
+    .finished = on_workspaces_finished,
+};
+
 /* ---------- outputs ---------- */
 
 static void on_output_geometry([[maybe_unused]] void *data,
@@ -6050,6 +6585,10 @@ static void output_destroy(struct output *o) {
     if (moved) {
         schedule_redraw(p);
         update_hover(p);
+    }
+    struct workspace_group *g;
+    wl_list_for_each(g, &p->workspace_groups, link) {
+        workspace_group_drop_output(g, o->wl_output);
     }
     wl_output_release(o->wl_output);
     wl_list_remove(&o->link);
@@ -6117,6 +6656,11 @@ static void on_global(void *data, struct wl_registry *registry, uint32_t name,
                version >= 2) {
         p->export_manager =
             wl_registry_bind(registry, name, &hyprland_toplevel_export_manager_v1_interface, 2);
+    } else if (strcmp(interface, hyprland_toplevel_mapping_manager_v1_interface.name) == 0) {
+        p->mapping_manager =
+            wl_registry_bind(registry, name, &hyprland_toplevel_mapping_manager_v1_interface, 1);
+    } else if (strcmp(interface, ext_workspace_manager_v1_interface.name) == 0) {
+        p->workspace_manager_global = name; // bound by main once the outputs are, as above
     } else if (strcmp(interface, xdg_wm_base_interface.name) == 0) {
         p->wm_base_version = min_u32(version, 3); // 3: xdg_popup.reposition
         p->wm_base = wl_registry_bind(registry, name, &xdg_wm_base_interface, p->wm_base_version);
@@ -6358,6 +6902,19 @@ static void cleanup(struct palkki *p) {
     if (p->toplevel_manager != nullptr) {
         zwlr_foreign_toplevel_manager_v1_destroy(p->toplevel_manager);
     }
+    if (p->mapping_manager != nullptr) {
+        hyprland_toplevel_mapping_manager_v1_destroy(p->mapping_manager);
+    }
+    struct workspace *ws, *wstmp;
+    wl_list_for_each_safe(ws, wstmp, &p->workspaces, link) { workspace_destroy(ws); }
+    struct workspace_group *g, *gtmp;
+    wl_list_for_each_safe(g, gtmp, &p->workspace_groups, link) { workspace_group_destroy(g); }
+    if (p->workspace_manager != nullptr) {
+        ext_workspace_manager_v1_destroy(p->workspace_manager);
+    }
+    if (p->hypr_ok) {
+        hypr_finish(&p->hypr);
+    }
     struct output *o, *otmp;
     wl_list_for_each_safe(o, otmp, &p->outputs, link) { output_destroy(o); }
     if (p->layer_shell != nullptr) {
@@ -6409,6 +6966,8 @@ int main(void) {
     wl_list_init(&p.app_icons);
     icon_theme_init(&p.icon_theme);
     wl_list_init(&p.toplevels);
+    wl_list_init(&p.workspace_groups);
+    wl_list_init(&p.workspaces);
     pins_load(&p.pins);
 
     struct sigaction sa = {.sa_handler = on_signal}; // no SA_RESTART: interrupt poll()
@@ -6451,6 +7010,12 @@ int main(void) {
         cleanup(&p);
         return PALKKI_ERR_MISSING_GLOBALS;
     }
+    if (p.workspace_manager_global != 0) {
+        p.workspace_manager = wl_registry_bind(p.registry, p.workspace_manager_global,
+                                               &ext_workspace_manager_v1_interface, 1);
+        ext_workspace_manager_v1_add_listener(p.workspace_manager, &workspace_manager_listener, &p);
+    }
+    p.hypr_ok = hypr_init(&p.hypr); // before the windows arrive, to ask for their addresses
     if (p.toplevel_manager_global != 0) {
         p.toplevel_manager = wl_registry_bind(p.registry, p.toplevel_manager_global,
                                               &zwlr_foreign_toplevel_manager_v1_interface,
@@ -6494,7 +7059,7 @@ int main(void) {
 
     // Own poll loop: wl_display_dispatch() retries poll() on EINTR, so signals would not wake it.
     int ret = PALKKI_OK;
-    struct pollfd fds[11] = {
+    struct pollfd fds[12] = {
         {.fd = wl_display_get_fd(p.display), .events = POLLIN},
         {.fd = p.clock_fd, .events = POLLIN}, // a negative fd is ignored by poll()
         {.fd = -1},                           // D-Bus (tray)
@@ -6506,6 +7071,7 @@ int main(void) {
         {.fd = p.osd_fd, .events = POLLIN},
         {.fd = -1},                    // D-Bus (brightness), the system bus
         {.fd = -1, .events = POLLPRI}, // the backlight's sysfs file
+        {.fd = -1, .events = POLLIN},  // Hyprland's events
     };
     struct pollfd *pfd = &fds[0];
     while (p.running && !quit_requested) {
@@ -6523,6 +7089,13 @@ int main(void) {
         }
         if (p.brightness_ok && !brightness_dispatch(&p.brightness)) {
             brightness_stop(&p);
+        }
+        if (p.hypr_ok && !hypr_dispatch_events(&p.hypr)) {
+            p.hypr_ok = false; // every window is listed from now on
+            schedule_redraw(&p);
+        }
+        if (p.hypr_ok && p.hypr.stale) {
+            toplevels_update_workspaces(&p);
         }
         while (wl_display_prepare_read(p.display) != 0) {
             wl_display_dispatch_pending(p.display);
@@ -6554,6 +7127,7 @@ int main(void) {
                 timeout = t;
             }
         }
+        fds[11].fd = p.hypr_ok ? p.hypr.fd : -1;
         fds[7].fd = p.audio_ok ? audio_fd(&p.audio) : -1;
         fds[9].fd = fds[10].fd = -1;
         if (p.brightness_ok) {
@@ -6565,7 +7139,7 @@ int main(void) {
                 timeout = t;
             }
         }
-        if (poll(fds, 11, timeout) == -1) {
+        if (poll(fds, 12, timeout) == -1) {
             wl_display_cancel_read(p.display);
             if (errno == EINTR) {
                 continue;
