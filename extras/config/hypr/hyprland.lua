@@ -186,9 +186,9 @@ hl.gesture({
 ---------------------
 
 -- Tapping Super on its own (pressed and released with no other key) opens or closes fuzzel
--- (it has no toggle flag of its own: close it if open, else open it). Apart from Alt+Tab and the
--- workspaces below, everything else is done with the mouse: palkki for windows and power, title
--- bars to move, maximize and close.
+-- (it has no toggle flag of its own: close it if open, else open it). Apart from Alt+Tab, the
+-- workspaces below and snapping with Super+arrows (with the plugin, at the end), everything else is
+-- done with the mouse: palkki for windows and power, title bars to move, maximize and close.
 local toggleMenu = "pkill -x " .. menu .. " || " .. menu
 hl.bind("SUPER + Super_L", hl.dsp.exec_cmd(toggleMenu), { release = true })
 hl.bind("SUPER + Super_R", hl.dsp.exec_cmd(toggleMenu), { release = true })
@@ -306,4 +306,11 @@ hl.config({ plugin = { palkki = {
     remember_positions  = true,
     snap_maximize       = true,
 } } })
+
+-- Super+Left/Right fills that half of the screen (pressed again: on to the next monitor), Super+Up
+-- maximizes, Super+Down puts the window back where it was, or else minimizes it
+hl.bind("SUPER + left",  function() hl.plugin.palkki.snap("left") end)
+hl.bind("SUPER + right", function() hl.plugin.palkki.snap("right") end)
+hl.bind("SUPER + up",    function() hl.plugin.palkki.snap("maximize") end)
+hl.bind("SUPER + down",  function() hl.plugin.palkki.snap("restore") end)
 -- palkki-titlebars end
