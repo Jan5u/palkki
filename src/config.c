@@ -13,6 +13,8 @@ void config_defaults(struct palkki_config *cfg) {
     *cfg = (struct palkki_config){
         .all_monitors = true,
         .all_windows = true,
+        .current_workspace = true,
+        .workspaces = true,
         .thumbnails = true,
         .blur = true,
         .calendar_transparency = true,
@@ -285,7 +287,7 @@ static void load_file(struct palkki_config *cfg, const char *path, int depth, bo
         {"text_dim", &cfg->text_dim, false},
     };
 
-    // `key = on|off` settings (`windows` says all or monitor)
+    // `key = on|off` settings (`windows` says all or monitor, `window_workspaces` current or all)
     struct {
         const char *key;
         bool *value;
@@ -307,6 +309,8 @@ static void load_file(struct palkki_config *cfg, const char *path, int depth, bo
         {"menu_transparency", &cfg->menu_transparency, "on", "off"},
         {"thumbnail_transparency", &cfg->thumbnail_transparency, "on", "off"},
         {"windows", &cfg->all_windows, "all", "monitor"},
+        {"window_workspaces", &cfg->current_workspace, "current", "all"},
+        {"workspaces", &cfg->workspaces, "on", "off"},
         {"matugen", &cfg->matugen, "on", "off"},
     };
 

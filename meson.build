@@ -36,9 +36,12 @@ protocols = [
   wl_protocols_dir / 'stable/tablet/tablet-v2.xml', # referenced by cursor-shape
   wl_protocols_dir / 'staging/cursor-shape/cursor-shape-v1.xml',
   wl_protocols_dir / 'staging/ext-background-effect/ext-background-effect-v1.xml',
+  wl_protocols_dir / 'staging/ext-workspace/ext-workspace-v1.xml',
+  wl_protocols_dir / 'staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml', # referenced by toplevel-mapping
   'protocol/wlr-layer-shell-unstable-v1.xml',
   'protocol/wlr-foreign-toplevel-management-unstable-v1.xml',
   'protocol/hyprland-toplevel-export-v1.xml',
+  'protocol/hyprland-toplevel-mapping-v1.xml',
 ]
 
 protocol_srcs = []
@@ -76,6 +79,7 @@ palkki = executable(
   'src/battery.c',
   'src/audio.c',
   'src/brightness.c',
+  'src/hypr.c',
   protocol_srcs,
   dependencies: [
     wayland_client,

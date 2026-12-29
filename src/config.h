@@ -7,7 +7,7 @@
  * User settings from $XDG_CONFIG_HOME/palkki/config (default ~/.config/palkki/config):
  * `key = value` lines, `#` starts a comment. Colors are #rrggbb (`background` may be #rrggbbaa);
  * `monitors` is `all` or output names separated by spaces or commas; `windows` is `all` (default)
- * or `monitor`; `thumbnails`, `blur`, `calendar_transparency`, `menu_transparency`,
+ * or `monitor`; `window_workspaces` is `current` (default) or `all`; `workspaces`, `thumbnails`, `blur`, `calendar_transparency`, `menu_transparency`,
  * `thumbnail_transparency`, `wifi`, `wifi_transparency`, `audio`, `volume_osd`,
  * `audio_transparency`, `brightness`, `brightness_osd`, `battery`, `battery_notify_full` and
  * `battery_sounds` are `on` (default) or `off`; `battery_sound_low`, `battery_sound_critical`,
@@ -65,6 +65,10 @@ struct palkki_config {
     int monitor_count;
     // each bar lists every window, not only those on its own monitor (`windows = all`)
     bool all_windows;
+    // only the windows on a workspace being shown (`window_workspaces = current`, the default)
+    bool current_workspace;
+    // the workspaces' numbers left of the tray (`workspaces = on`, the default)
+    bool workspaces;
     // hovering a window button shows a live preview (`thumbnails = on`, the default)
     bool thumbnails;
     // blur what is behind a translucent bar (ext-background-effect-v1; `blur = on`, the default)
