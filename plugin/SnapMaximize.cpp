@@ -5,6 +5,7 @@
 #include <hyprland/src/config/shared/complex/ComplexDataTypes.hpp>
 #include <hyprland/src/desktop/state/FocusState.hpp>
 #include <hyprland/src/desktop/view/window/Window.hpp>
+#include <hyprland/src/event/EventBus.hpp>
 #include <hyprland/src/layout/LayoutManager.hpp>
 #include <hyprland/src/layout/supplementary/DragController.hpp>
 #include <hyprland/src/managers/eventLoop/EventLoopManager.hpp>
@@ -14,6 +15,7 @@
 #include <hyprland/src/state/MonitorState.hpp>
 
 #include <string_view>
+#include <vector>
 
 extern "C" {
 #include <lauxlib.h>
@@ -21,6 +23,7 @@ extern "C" {
 }
 
 #include "Maximize.hpp"
+#include "Minimize.hpp"
 #include "Util.hpp"
 #include "globals.hpp"
 
@@ -35,6 +38,32 @@ constexpr double SHARED_EDGE_SNAP_DISTANCE = 32;
 // the window being moved, and where it would snap if dropped now
 static PHLWINDOWREF s_candidate;
 static eSnap s_candidateSnap = eSnap::NONE;
+
+// A window filling half a monitor, and where it was before.
+struct SSnapped {
+    PHLWINDOWREF window;
+    Maximize::SSaved saved;
+    CBox box; // the half it was given
+    eSnap side;
+};
+static std::vector<SSnapped> s_snapped;
+
+// The window's entry if it was snapped to a half and its box is still `box`. Moved or resized
+// since, by whatever means, it no longer is: comparing needs no hook on any of them.
+static const SSnapped *findSnapped(PHLWINDOW window, const CBox &box) {
+    for (const auto &s : s_snapped) {
+        if (s.window.lock() == window && s.box == box)
+            return &s;
+    }
+    return nullptr;
+}
+
+static void eraseSnapped(PHLWINDOW window) {
+    std::erase_if(s_snapped, [&](const SSnapped &s) {
+        const auto w = s.window.lock();
+        return !w || w == window;
+    });
+}
 
 static eSnap snapAtCursor() {
     const auto mouse = g_pInputManager->getMouseCoordsInternal();
@@ -93,7 +122,7 @@ static CBox halfBox(PHLWINDOW window, PHLMONITOR monitor, eSnap side) {
     return box.round();
 }
 
-void SnapMaximize::snap(PHLWINDOW window, eSnap where, PHLMONITOR monitor) {
+void SnapMaximize::snap(PHLWINDOW window, eSnap where, PHLMONITOR monitor, bool dropped) {
     if (!validMapped(window) || where == eSnap::NONE)
         return;
     if (!monitor)
@@ -104,6 +133,14 @@ void SnapMaximize::snap(PHLWINDOW window, eSnap where, PHLMONITOR monitor) {
     auto &fullscreen = *Fullscreen::controller();
     if (fullscreen.isFullscreen(window))
         fullscreen.setFullscreenMode(window, Fullscreen::FSMODE_NONE);
+
+    // where restoring goes back to, read before anything below moves the window. From one half
+    // to the other, or maximized in between, that's still where it was before the first.
+    auto saved = Maximize::saved(window).value_or(
+        Maximize::SSaved{window->layoutTarget()->position(), Maximize::workArea(window)});
+    if (const auto *snapped = findSnapped(window, saved.box))
+        saved = snapped->saved;
+
     if (where != eSnap::MAXIMIZE)
         Maximize::forget(window); // placed in half the monitor below
 
@@ -116,6 +153,17 @@ void SnapMaximize::snap(PHLWINDOW window, eSnap where, PHLMONITOR monitor) {
         Desktop::focusState()->fullWindowFocus(window, Desktop::FOCUS_REASON_CLICK);
     }
 
+    // Dropped at an edge it hangs over it, by almost all of its width at worst: restoring brings
+    // it back beside that edge, title bar and border included
+    if (dropped) {
+        const auto reserved = window->getFullWindowReservedArea();
+        const auto area = Maximize::workArea(window);
+        const CBox inside = {area.pos() + reserved.topLeft,
+                             area.size() - (reserved.topLeft + reserved.bottomRight)};
+        saved = {Util::clampInto(window->layoutTarget()->position(), inside), area};
+        Util::placeWindow(window, saved.box); // maximizing saves the box it finds
+    }
+
     if (where == eSnap::MAXIMIZE) {
         Maximize::maximize(window);
         return;
@@ -124,7 +172,55 @@ void SnapMaximize::snap(PHLWINDOW window, eSnap where, PHLMONITOR monitor) {
     const auto box = halfBox(window, monitor, where);
     if (box.w < 1 || box.h < 1)
         return;
-    window->layoutTarget()->setPositionGlobal(box);
+    Util::placeWindow(window, box);
+    eraseSnapped(window);
+    s_snapped.push_back({window, saved, window->layoutTarget()->position(), where});
+}
+
+void SnapMaximize::restore(PHLWINDOW window) {
+    if (!validMapped(window))
+        return;
+    auto &fullscreen = *Fullscreen::controller();
+    if (fullscreen.isFullscreen(window)) {
+        // Hyprland's own maximize, of a tiled window. Really fullscreen (a game, a video) it
+        // stays: one key press shouldn't minimize that.
+        if (fullscreen.isFullscreen(window, Fullscreen::FSMODE_MAXIMIZED))
+            fullscreen.setFullscreenMode(window, Fullscreen::FSMODE_NONE);
+        return;
+    }
+    if (Maximize::isMaximized(window)) {
+        Maximize::restore(window);
+        return;
+    }
+    if (const auto *snapped = findSnapped(window, window->layoutTarget()->position())) {
+        const auto saved = snapped->saved;
+        eraseSnapped(window);
+        Util::placeWindow(window,
+                          Util::carryOver(saved.box, saved.area, Maximize::workArea(window)));
+        return;
+    }
+    Minimize::minimize(window);
+}
+
+// Snaps to a half; a window already filling it goes on to the near half of the next monitor
+// that way, if there is one.
+static void snapOrStepOver(PHLWINDOW window, eSnap side) {
+    const auto *snapped =
+        Maximize::isMaximized(window) || Fullscreen::controller()->isFullscreen(window)
+            ? nullptr
+            : findSnapped(window, window->layoutTarget()->position());
+    if (!snapped || snapped->side != side) {
+        SnapMaximize::snap(window, side);
+        return;
+    }
+    const bool left = side == eSnap::LEFT;
+    const auto next = State::monitorState()
+                          ->query()
+                          .relativeTo(window->m_monitor.lock())
+                          .inDirection(left ? Math::DIRECTION_LEFT : Math::DIRECTION_RIGHT)
+                          .run();
+    if (next && next != window->m_monitor.lock())
+        SnapMaximize::snap(window, left ? eSnap::RIGHT : eSnap::LEFT, next);
 }
 
 static void onDragMotion() {
@@ -161,20 +257,26 @@ static void onDragEnded() {
     g_pEventLoopManager->doLater(
         [ref = PHLWINDOWREF{window}, monitorRef = PHLMONITORREF{monitor}, snap] {
             if (const auto w = ref.lock())
-                SnapMaximize::snap(w, snap, monitorRef.lock());
+                SnapMaximize::snap(w, snap, monitorRef.lock(), true);
         });
 }
 
 // hl.plugin.palkki.snap("left" | "right" | "maximize" [, monitor name])
-// Snaps the focused window, on the given monitor or else the window's own.
+// Snaps the focused window, on the given monitor or else the window's own (and from there to the
+// next one). hl.plugin.palkki.snap("restore") undoes it, or minimizes.
 static int luaSnap(lua_State *L) {
     const std::string_view where = luaL_checkstring(L, 1);
+    if (where == "restore") {
+        SnapMaximize::restore(Desktop::focusState()->window());
+        return 0;
+    }
     const eSnap snap = where == "left"       ? eSnap::LEFT
                        : where == "right"    ? eSnap::RIGHT
                        : where == "maximize" ? eSnap::MAXIMIZE
                                              : eSnap::NONE;
     if (snap == eSnap::NONE)
-        return luaL_error(L, "hl.plugin.palkki.snap: expected \"left\", \"right\" or \"maximize\"");
+        return luaL_error(L, "hl.plugin.palkki.snap: expected \"left\", \"right\", \"maximize\" "
+                             "or \"restore\"");
 
     PHLMONITOR monitor;
     if (!lua_isnoneornil(L, 2)) {
@@ -187,7 +289,12 @@ static int luaSnap(lua_State *L) {
             return luaL_error(L, "hl.plugin.palkki.snap: no monitor named %s", name.data());
     }
 
-    if (const auto window = Desktop::focusState()->window())
+    const auto window = Desktop::focusState()->window();
+    if (!validMapped(window))
+        return 0;
+    if (snap != eSnap::MAXIMIZE && !monitor)
+        snapOrStepOver(window, snap);
+    else
         SnapMaximize::snap(window, snap, monitor);
     return 0;
 }
@@ -196,6 +303,9 @@ void SnapMaximize::init() {
     const auto &drag = g_layoutManager->dragController();
     static auto motionListener = drag->m_events.motion.listen([] { onDragMotion(); });
     static auto endedListener = drag->m_events.ended.listen([] { onDragEnded(); });
+
+    static auto closeListener =
+        Event::bus()->m_events.window.close.listen([](PHLWINDOW window) { eraseSnapped(window); });
 
     HyprlandAPI::addLuaFunction(PHANDLE, "palkki", "snap", luaSnap);
 }
